@@ -33,6 +33,7 @@ func BuildWingetArgs(packageID string, customArgs string) []string {
 		"install",
 		"--id", packageID,
 		"--exact",
+		"--scope", "machine",
 		"--silent",
 		"--accept-source-agreements",
 		"--accept-package-agreements",
