@@ -38,14 +38,29 @@ func BuildWingetArgs(packageID string, customArgs string) []string {
 		"--accept-source-agreements",
 		"--accept-package-agreements",
 	}
+	var parsedCustomArgs []string
 	if customArgs != "" {
 		if parsed, err := shlex.Split(customArgs, true); err == nil && len(parsed) > 0 {
-			args = append(args, parsed...)
+			parsedCustomArgs = parsed
 		} else {
-			args = append(args, strings.Fields(customArgs)...)
+			parsedCustomArgs = strings.Fields(customArgs)
 		}
 	}
+	if !hasWingetSourceArg(parsedCustomArgs) {
+		args = append(args, "--source", "winget")
+	}
+	args = append(args, parsedCustomArgs...)
 	return args
+}
+
+func hasWingetSourceArg(args []string) bool {
+	for _, arg := range args {
+		if strings.EqualFold(arg, "--source") || strings.EqualFold(arg, "-s") ||
+			strings.HasPrefix(strings.ToLower(arg), "--source=") || strings.HasPrefix(strings.ToLower(arg), "-s=") {
+			return true
+		}
+	}
+	return false
 }
 
 // BuildCustomArgs parses a string of silent arguments into an argument slice.
