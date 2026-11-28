@@ -23,7 +23,7 @@ func InstallPackage(action nats.DeployAction, keepUpdated bool, debug bool) (str
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	wgPath, err := locateWinGet()
+	wgPath, err := LocateWinGet()
 	if err != nil {
 		log.Printf("[ERROR]: could not locate the winget.exe command %v", err)
 		return "", "", err
@@ -91,7 +91,7 @@ func UpdatePackage(action nats.DeployAction) (string, string, error) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	wgPath, err := locateWinGet()
+	wgPath, err := LocateWinGet()
 	if err != nil {
 		log.Printf("[ERROR]: could not locate the winget.exe command %v", err)
 		return "", "", err
@@ -146,7 +146,7 @@ func UninstallPackage(action nats.DeployAction) (string, string, error) {
 
 	log.Printf("[INFO]: received a request to remove package %s using winget", action.PackageId)
 
-	wgPath, err := locateWinGet()
+	wgPath, err := LocateWinGet()
 	if err != nil {
 		log.Printf("[ERROR]: could not locate the winget.exe command %v", err)
 		return "", "", err
@@ -198,30 +198,36 @@ func UninstallPackage(action nats.DeployAction) (string, string, error) {
 	return stdout.String(), stderr.String(), nil
 }
 
-func locateWinGet() (string, error) {
+// LocateWinGet finds winget.exe for processes running as the local system user.
+func LocateWinGet() (string, error) {
 	// We must find the location for winget.exe for local system user
 	// Ref: https://github.com/microsoft/winget-cli/discussions/962#discussioncomment-1561274
-	desktopAppInstallerPath := ""
-	if err := filepath.WalkDir("C:\\Program Files\\WindowsApps", func(path string, d fs.DirEntry, err error) error {
+	var wingetPath string
+	walkErr := filepath.WalkDir("C:\\Program Files\\WindowsApps", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
 		if d.IsDir() && strings.HasPrefix(d.Name(), "Microsoft.DesktopAppInstaller_") && strings.HasSuffix(d.Name(), "_x64__8wekyb3d8bbwe") {
-			desktopAppInstallerPath = path
+			candidate := filepath.Join(path, "winget.exe")
+			if _, err := exec.LookPath(candidate); err == nil {
+				wingetPath = candidate
+			}
 		}
 		return nil
-	}); err != nil {
-		return "", err
+	})
+	if wingetPath != "" {
+		return wingetPath, nil
 	}
 
-	if desktopAppInstallerPath == "" {
-		return "", fmt.Errorf("desktopAppInstaller path not found")
+	wgPath, pathErr := exec.LookPath("winget.exe")
+	if pathErr == nil {
+		return wgPath, nil
 	}
 
-	// We must locate winget.exe
-	wgPath, err := exec.LookPath(filepath.Join(desktopAppInstallerPath, "winget.exe"))
-	if err != nil {
-		return "", err
+	if walkErr != nil {
+		return "", fmt.Errorf("could not search WindowsApps for winget.exe: %w; PATH lookup failed: %v", walkErr, pathErr)
 	}
-
-	return wgPath, nil
+	return "", fmt.Errorf("winget.exe not found in WindowsApps or PATH: %w", pathErr)
 }
 
 func GetExplicitelyDeletedPackages(deployments []string, installed string) []string {
@@ -237,7 +243,7 @@ func GetExplicitelyDeletedPackages(deployments []string, installed string) []str
 }
 
 func GetWinGetInstalledPackagesList() (string, error) {
-	wgPath, err := locateWinGet()
+	wgPath, err := LocateWinGet()
 	if err != nil {
 		log.Printf("[ERROR]: could not locate the winget.exe command %v", err)
 		return "", err

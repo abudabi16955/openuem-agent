@@ -175,7 +175,7 @@ func cbtHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	if nCode == HCBT_CREATEWND {
 		hwnd := wParam
 		if lParam != 0 {
-			cbt := (*CBT_CREATEWNDW)(unsafe.Pointer(lParam))
+			cbt := *(**CBT_CREATEWNDW)(unsafe.Pointer(&lParam))
 			if cbt != nil && cbt.Lpcs != nil {
 				cbt.Lpcs.X = -32000
 				cbt.Lpcs.Y = -32000

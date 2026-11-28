@@ -15,6 +15,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/open-uem/openuem-agent/internal/commands/deploy"
 	"golang.org/x/sys/windows"
 )
 
@@ -146,7 +147,11 @@ func (e *WindowsExecutor) Execute(pkg PackageItem, localPath string, userTokens 
 			targetID = pkg.DownloadURL
 		}
 		args := BuildWingetArgs(targetID, pkg.SilentArgs)
-		return e.runCommand("winget.exe", args, execContext, userToken)
+		wingetPath, err := deploy.LocateWinGet()
+		if err != nil {
+			return "", fmt.Errorf("failed to locate winget.exe: %w", err)
+		}
+		return e.runCommand(wingetPath, args, execContext, userToken)
 
 	default:
 		return "", fmt.Errorf("unsupported package type: %s", pkg.PackageType)
