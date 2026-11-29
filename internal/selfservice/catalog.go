@@ -24,6 +24,7 @@ type PackageItem struct {
 	IconURL          string `json:"icon_url,omitempty"`
 	PackageType      string `json:"package_type"` // msi, exe, zip, winget
 	SourceType       string `json:"source_type"`  // upload, https
+	SourceURL        string `json:"source_url,omitempty"`
 	DownloadURL      string `json:"download_url,omitempty"`
 	Checksum         string `json:"checksum,omitempty"`
 	SHA256           string `json:"sha256,omitempty"`

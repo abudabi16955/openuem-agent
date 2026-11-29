@@ -55,3 +55,50 @@ func TestBuildWingetArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestWingetTargetID(t *testing.T) {
+	tests := []struct {
+		name string
+		pkg  PackageItem
+		want string
+	}{
+		{
+			name: "source URL has highest priority",
+			pkg: PackageItem{
+				Name:        "7-Zip",
+				SourceURL:   "7zip.7zip",
+				DownloadURL: "legacy.package.id",
+			},
+			want: "7zip.7zip",
+		},
+		{
+			name: "legacy download URL package ID is supported",
+			pkg: PackageItem{
+				Name:        "VLC media player",
+				DownloadURL: "VideoLAN.VLC",
+			},
+			want: "VideoLAN.VLC",
+		},
+		{
+			name: "API download path is never used as package ID",
+			pkg: PackageItem{
+				Name:        "Mozilla.Firefox",
+				DownloadURL: "/api/v1/packages/download/7af3d4d8",
+			},
+			want: "Mozilla.Firefox",
+		},
+		{
+			name: "name is fallback when identifiers are empty",
+			pkg:  PackageItem{Name: "Git.Git"},
+			want: "Git.Git",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := wingetTargetID(tt.pkg); got != tt.want {
+				t.Fatalf("wingetTargetID() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

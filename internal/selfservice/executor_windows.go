@@ -141,11 +141,7 @@ func (e *WindowsExecutor) Execute(pkg PackageItem, localPath string, userTokens 
 		}
 
 	case "winget":
-		targetID := pkg.ID
-		if pkg.DownloadURL != "" && !strings.HasPrefix(pkg.DownloadURL, "http") {
-			// In case DownloadURL was used to hold winget package ID
-			targetID = pkg.DownloadURL
-		}
+		targetID := wingetTargetID(pkg)
 		args := BuildWingetArgs(targetID, pkg.SilentArgs)
 		wingetPath, err := deploy.LocateWinGet()
 		if err != nil {
