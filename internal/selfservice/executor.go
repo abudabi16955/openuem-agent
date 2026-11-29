@@ -53,6 +53,19 @@ func BuildWingetArgs(packageID string, customArgs string) []string {
 	return args
 }
 
+func wingetTargetID(pkg PackageItem) string {
+	if sourceURL := strings.TrimSpace(pkg.SourceURL); sourceURL != "" {
+		return sourceURL
+	}
+
+	if downloadURL := strings.TrimSpace(pkg.DownloadURL); downloadURL != "" &&
+		!strings.HasPrefix(downloadURL, "/api/v1/packages/download/") {
+		return downloadURL
+	}
+
+	return pkg.Name
+}
+
 func hasWingetSourceArg(args []string) bool {
 	for _, arg := range args {
 		if strings.EqualFold(arg, "--source") || strings.EqualFold(arg, "-s") ||
