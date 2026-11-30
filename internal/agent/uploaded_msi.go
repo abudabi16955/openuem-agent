@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	openuem_nats "github.com/open-uem/nats"
 )
 
@@ -49,7 +50,10 @@ func downloadUploadedMSI(ctx context.Context, client *http.Client, consoleBaseUR
 	if err != nil || base.Scheme != "https" || base.Host == "" {
 		return "", errors.New("trusted console URL must be an absolute HTTPS URL")
 	}
-	if descriptor.PackageID == "" || descriptor.Size <= 0 || len(descriptor.SHA256) != 64 {
+	if _, err := uuid.Parse(descriptor.PackageID); err != nil {
+		return "", fmt.Errorf("uploaded MSI descriptor has an invalid package ID: %w", err)
+	}
+	if len(descriptor.SHA256) != 64 {
 		return "", errors.New("uploaded MSI descriptor is incomplete")
 	}
 	downloadURL := *base
@@ -85,12 +89,20 @@ func downloadUploadedMSI(ctx context.Context, client *http.Client, consoleBaseUR
 		}
 	}()
 	hasher := sha256.New()
-	written, err := io.Copy(io.MultiWriter(temporary, hasher), io.LimitReader(resp.Body, descriptor.Size+1))
+	var body io.Reader = resp.Body
+	if descriptor.Size > 0 {
+		body = io.LimitReader(resp.Body, descriptor.Size+1)
+	}
+	written, err := io.Copy(io.MultiWriter(temporary, hasher), body)
 	if err != nil {
 		return "", fmt.Errorf("write uploaded MSI: %w", err)
 	}
-	if written != descriptor.Size {
-		return "", fmt.Errorf("uploaded MSI size mismatch: got %d, want %d", written, descriptor.Size)
+	if descriptor.Size > 0 {
+		if written != descriptor.Size {
+			return "", fmt.Errorf("uploaded MSI size mismatch: got %d, want %d", written, descriptor.Size)
+		}
+	} else if written == 0 {
+		return "", errors.New("uploaded MSI is empty")
 	}
 	if actual := hex.EncodeToString(hasher.Sum(nil)); !strings.EqualFold(actual, descriptor.SHA256) {
 		return "", errors.New("uploaded MSI SHA-256 mismatch")

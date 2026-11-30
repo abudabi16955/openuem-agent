@@ -222,6 +222,6 @@ func getMSIErrorCodeDescription(code string) string {
 	case "1654":
 		return "The argument was not recognized. Available beginning with Windows Installer version 4.5"
 	default:
-		return ""
+		return "Unknown MSI error (exit code " + code + ")"
 	}
 }

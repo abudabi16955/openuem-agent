@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"slices"
 	"github.com/open-uem/openuem-agent/internal/agent/dsc"
 	"github.com/open-uem/wingetcfg/wingetcfg"
+	"slices"
 )
 
 func TestRunTasksGuaranteedReportOnTaskError(t *testing.T) {
@@ -267,6 +267,34 @@ func TestMSIPackageTask_WindowsInstallerStatusCheck(t *testing.T) {
 		}
 		if !slices.Contains(tc.Success, "task_msi_absent") {
 			t.Errorf("expected task_msi_absent to be marked successful in TaskControl")
+		}
+	})
+
+	t.Run("Known expected version with unknown installed version is not compliant", func(t *testing.T) {
+		dsc.IsMSIProductInstalledFunc = func(productCode string) (bool, string, error) {
+			return true, "", nil // installed but version unknown
+		}
+
+		res := &wingetcfg.WinGetResource{
+			ID: "task_msi_unknown_version",
+			Settings: map[string]any{
+				"Ensure":    "Present",
+				"Path":      "C:\\packages\\nonexistent_test.msi",
+				"ProductId": "{TEST-GUID-1}",
+				"Version":   "1.2.3",
+			},
+		}
+
+		tc := &dsc.TaskControl{Success: []string{}}
+		report, err := a.MSIPackageTask(res, taskControlPath, tc, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if report == nil {
+			t.Fatal("expected install attempt when installed version is unknown but expected version is set")
+		}
+		if slices.Contains(tc.Success, "task_msi_unknown_version") {
+			t.Error("task with unknown installed version must not be marked successful")
 		}
 	})
 }

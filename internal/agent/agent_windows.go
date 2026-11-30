@@ -1791,7 +1791,7 @@ func (a *Agent) MSIPackageTask(r *wingetcfg.WinGetResource, taskControlPath stri
 			if ensure == "Present" {
 				if isInstalled {
 					// Compliant if installed and versions match (or no specific version expected)
-					isCompliant := (expectedVersion == "" || installedVersion == "" || dsc.VersionsMatch(installedVersion, expectedVersion))
+					isCompliant := expectedVersion == "" || (installedVersion != "" && dsc.VersionsMatch(installedVersion, expectedVersion))
 					if isCompliant && !force {
 						log.Printf("[INFO]: MSI package %s (ProductCode: %s, Version: %s) is already installed; skipping installation", r.ID, productID, installedVersion)
 						if !taskAlreadySuccessful {

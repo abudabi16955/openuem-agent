@@ -78,3 +78,31 @@ func TestDownloadUploadedMSIRejectsMismatchRedirectAndTimeout(t *testing.T) {
 		t.Fatal("expected timeout")
 	}
 }
+
+func TestDownloadUploadedMSIAcceptsUnknownSizeWhenHashMatches(t *testing.T) {
+	data := []byte("valid-msi")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(data) }))
+	defer server.Close()
+	descriptor := descriptorFor(data)
+	descriptor.Size = 0
+	cache := t.TempDir()
+	path, err := downloadUploadedMSI(context.Background(), server.Client(), server.URL, cache, descriptor)
+	if err != nil {
+		t.Fatalf("unknown size with valid hash must be accepted: %v", err)
+	}
+	actual, err := os.ReadFile(path)
+	if err != nil || string(actual) != string(data) {
+		t.Fatalf("bad cached MSI: %q, %v", actual, err)
+	}
+}
+
+func TestDownloadUploadedMSIRejectsInvalidPackageID(t *testing.T) {
+	data := []byte("valid-msi")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(data) }))
+	defer server.Close()
+	descriptor := descriptorFor(data)
+	descriptor.PackageID = "../escape"
+	if _, err := downloadUploadedMSI(context.Background(), server.Client(), server.URL, t.TempDir(), descriptor); err == nil {
+		t.Fatal("expected invalid package ID to be rejected")
+	}
+}
