@@ -4,6 +4,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -26,16 +27,16 @@ import (
 	openuem_nats "github.com/open-uem/nats"
 	"github.com/open-uem/openuem-agent/internal/agent/dsc"
 	"github.com/open-uem/openuem-agent/internal/bitlocker"
-	"github.com/open-uem/openuem-agent/internal/selfservice"
 	"github.com/open-uem/openuem-agent/internal/commands/deploy"
-	"github.com/open-uem/openuem-agent/internal/commands/runtime"
 	rd "github.com/open-uem/openuem-agent/internal/commands/remote-desktop"
 	"github.com/open-uem/openuem-agent/internal/commands/report"
+	"github.com/open-uem/openuem-agent/internal/commands/runtime"
 	"github.com/open-uem/openuem-agent/internal/commands/sftp"
+	"github.com/open-uem/openuem-agent/internal/selfservice"
 	openuem_utils "github.com/open-uem/utils"
 	"github.com/open-uem/wingetcfg/wingetcfg"
-	"gopkg.in/yaml.v3"
 	"golang.org/x/sys/windows/registry"
+	"gopkg.in/yaml.v3"
 )
 
 func (a *Agent) Start() {
@@ -329,7 +330,8 @@ func (a *Agent) GetWingetConfigureProfiles() {
 	}
 
 	profileRequest := openuem_nats.CfgProfiles{
-		AgentID: a.Config.UUID,
+		AgentID:             a.Config.UUID,
+		SupportsUploadedMSI: true,
 	}
 
 	if a.Config.Debug {
@@ -381,6 +383,14 @@ func (a *Agent) ProcessProfileResponse(msg *nats.Msg, force bool) {
 			ProfileID: p.ProfileID,
 			Success:   true,
 		}
+		if p.UnsupportedReason != "" {
+			profileReport.Success = false
+			profileReport.Error = p.UnsupportedReason
+			if err := a.SendProfileReport(&profileReport); err != nil {
+				log.Printf("[ERROR]: could not report unsupported profile: %v", err)
+			}
+			continue
+		}
 
 		if a.Config.Debug {
 			log.Println("[DEBUG]: wingetcfg.profile to be unmarshalled")
@@ -412,7 +422,7 @@ func (a *Agent) ProcessProfileResponse(msg *nats.Msg, force bool) {
 
 		errData := ""
 
-		taskReports, err := a.ApplyConfiguration(p.ProfileID, cfg, p.Exclusions, p.Deployments, taskControl, taskControlPath, force)
+		taskReports, err := a.ApplyConfiguration(p.ProfileID, cfg, p.Exclusions, p.Deployments, p.UploadedMSI, taskControl, taskControlPath, force)
 		if err != nil {
 			log.Println("[ERROR]: could not apply profile")
 			profileReport.Error = err.Error()
@@ -461,7 +471,7 @@ func (a *Agent) ProcessProfileResponse(msg *nats.Msg, force bool) {
 
 }
 
-func (a *Agent) ApplyConfiguration(profileID int, config []byte, exclusions, deployments []string, taskControl *dsc.TaskControl, taskControlPath string, force bool) ([]openuem_nats.TaskReport, error) {
+func (a *Agent) ApplyConfiguration(profileID int, config []byte, exclusions, deployments []string, uploadedMSI map[string]openuem_nats.UploadedMSIPackage, taskControl *dsc.TaskControl, taskControlPath string, force bool) ([]openuem_nats.TaskReport, error) {
 	var cfg wingetcfg.WinGetCfg
 
 	// Unmarshall profile
@@ -503,7 +513,7 @@ func (a *Agent) ApplyConfiguration(profileID int, config []byte, exclusions, dep
 	}()
 
 	// Run tasks defined in the profile and report if profile was applied successfully
-	return a.RunTasks(cfg, profileID, taskControlPath, taskControl, force)
+	return a.RunTasks(cfg, profileID, uploadedMSI, taskControlPath, taskControl, force)
 }
 
 func (a *Agent) CheckIfCfgPackagesInstalled(cfg wingetcfg.WinGetCfg, installed string) {
@@ -815,7 +825,7 @@ func (a *Agent) ExecutePowerShellScript(script string, timeout ...time.Duration)
 	return "", "", false, nil
 }
 
-func (a *Agent) RunTasks(cfg wingetcfg.WinGetCfg, profileID int, taskControlPath string, taskControl *dsc.TaskControl, force bool) ([]openuem_nats.TaskReport, error) {
+func (a *Agent) RunTasks(cfg wingetcfg.WinGetCfg, profileID int, uploadedMSI map[string]openuem_nats.UploadedMSIPackage, taskControlPath string, taskControl *dsc.TaskControl, force bool) ([]openuem_nats.TaskReport, error) {
 	taskReports := []openuem_nats.TaskReport{}
 
 	for _, resource := range cfg.Properties.Resources {
@@ -844,6 +854,31 @@ func (a *Agent) RunTasks(cfg wingetcfg.WinGetCfg, profileID int, taskControlPath
 		case wingetcfg.WinGetLocalUserResource:
 			taskReport, err = a.LocalUserTask(resource, taskControlPath, taskControl, force)
 		case wingetcfg.WinGetMSIPackageResource:
+			if descriptor, ok := uploadedMSI[resource.ID]; ok {
+				uploadedMSILock.Lock()
+				client, clientErr := uploadedMSIHTTPClient(a.Config)
+				if clientErr == nil {
+					cacheDir := filepath.Join(filepath.Dir(taskControlPath), "uploaded-msi")
+					var localPath string
+					localPath, clientErr = downloadUploadedMSI(context.Background(), client, a.Config.ConsoleURL, cacheDir, descriptor)
+					if clientErr == nil {
+						clientErr = secureUploadedMSI(localPath)
+					}
+					if clientErr == nil {
+						settings := make(map[string]any, len(resource.Settings))
+						for key, value := range resource.Settings {
+							settings[key] = value
+						}
+						settings["Path"] = localPath
+						resource.Settings = settings
+					}
+				}
+				uploadedMSILock.Unlock()
+				if clientErr != nil {
+					err = clientErr
+					break
+				}
+			}
 			taskReport, err = a.MSIPackageTask(resource, taskControlPath, taskControl, force)
 		case wingetcfg.WinGetPackageResource:
 			taskReport, err = a.PackageManagementTask(resource, taskControlPath, taskControl, force)
@@ -1710,6 +1745,24 @@ func (a *Agent) MSIPackageTask(r *wingetcfg.WinGetResource, taskControlPath stri
 	taskAlreadySuccessful := slices.Contains(t.Success, r.ID)
 
 	if !taskAlreadySuccessful || force {
+		// Acquire the Windows Installer's own Global\_MSIExecute mutex so this profile-driven
+		// MSI install/uninstall is serialized with any concurrent Self-Service MSI install,
+		// avoiding ERROR_INSTALL_ALREADY_RUNNING (1618).
+		msiMutexTimeout := 10 * time.Minute
+		if timeoutDuration > 0 {
+			msiMutexTimeout = timeoutDuration
+		}
+		releaseMSIExecuteMutex, err := selfservice.WaitForMSIExecuteMutex(msiMutexTimeout)
+		if err != nil {
+			return &openuem_nats.TaskReport{
+				Name:    r.ID,
+				StdErr:  err.Error(),
+				Failed:  true,
+				EndTime: time.Now().Local().Format(time.RFC3339Nano),
+			}, nil
+		}
+		defer releaseMSIExecuteMutex()
+
 		if ensure == "Present" {
 			stdout, stderr, timedOut, err := dsc.InstallMSIPackage(path, arguments, logPath, timeoutArgs...)
 			if err != nil && !timedOut {
@@ -2166,7 +2219,13 @@ func (a *Agent) AgentRunTaskSubscribe() error {
 			log.Printf("[ERROR]: could not send the response to agent.windowstask message")
 		}
 
-		tasks, err := a.ApplyConfiguration(profileConfig.ProfileID, cfg, profileConfig.Exclusions, profileConfig.Exclusions, taskControl, taskControlPath, true)
+		if profileConfig.UnsupportedReason != "" {
+			profileReport.Error = profileConfig.UnsupportedReason
+			profileReport.Success = false
+			_ = a.SendProfileReport(&profileReport)
+			return
+		}
+		tasks, err := a.ApplyConfiguration(profileConfig.ProfileID, cfg, profileConfig.Exclusions, profileConfig.Exclusions, profileConfig.UploadedMSI, taskControl, taskControlPath, true)
 		if err != nil {
 			log.Println("[ERROR]: could not apply YAML Windows task file")
 			profileReport.Error = err.Error()
@@ -2226,7 +2285,6 @@ func (a *Agent) RunProfileSubscribe() error {
 	}
 	return nil
 }
-
 
 func (a *Agent) BitLockerForceEscrowSubscribe() error {
 	if a.NATSConnection == nil {

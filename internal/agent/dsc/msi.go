@@ -4,9 +4,9 @@ package dsc
 
 import (
 	"errors"
-	"time"
 	"fmt"
 	"strings"
+	"time"
 )
 
 func InstallMSIPackage(path string, extraArguments string, logPath string, timeout ...time.Duration) (string, string, bool, error) {
@@ -48,11 +48,15 @@ func InstallMSIPackage(path string, extraArguments string, logPath string, timeo
 		return "", stderr, false, nil
 	}
 
-	if strings.TrimSpace(stdout) == "0" {
+	exitCode := strings.TrimSpace(stdout)
+	if exitCode == "0" {
 		return "The action completed successfully", "", false, nil
 	}
+	if exitCode == "3010" {
+		return "The action completed successfully; a restart is required", "", false, nil
+	}
 
-	return "", getMSIErrorCodeDescription(strings.TrimSpace(stdout)), false, nil
+	return "", getMSIErrorCodeDescription(exitCode), false, nil
 }
 
 func UninstallMSIPackage(path string, extraArguments string, logPath string, timeout ...time.Duration) (string, string, bool, error) {

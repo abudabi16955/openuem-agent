@@ -3,8 +3,8 @@
 package agent
 
 import (
-	"os"
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,7 +36,7 @@ func TestRunTasksGuaranteedReportOnTaskError(t *testing.T) {
 		},
 	}
 
-	reports, err := a.RunTasks(cfg, 100, taskControlPath, taskControl, false)
+	reports, err := a.RunTasks(cfg, 100, nil, taskControlPath, taskControl, false)
 	if err != nil {
 		t.Fatalf("expected nil error from RunTasks despite task execution error, got: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestRunTasksMultipleTasksContinueOnFailure(t *testing.T) {
 		},
 	}
 
-	reports, err := a.RunTasks(cfg, 42, taskControlPath, taskControl, false)
+	reports, err := a.RunTasks(cfg, 42, nil, taskControlPath, taskControl, false)
 	if err != nil {
 		t.Fatalf("expected RunTasks not to abort with error, got: %v", err)
 	}
@@ -115,7 +115,6 @@ func TestRunTasksMultipleTasksContinueOnFailure(t *testing.T) {
 		}
 	}
 }
-
 
 func TestPreparePowerShellScriptWindows(t *testing.T) {
 	script := "Write-Output 'zażółć gęślą jaźń'"
