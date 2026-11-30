@@ -1742,117 +1742,202 @@ func (a *Agent) MSIPackageTask(r *wingetcfg.WinGetResource, taskControlPath stri
 		timeoutArgs = append(timeoutArgs, timeoutDuration)
 	}
 
+	productID, _ := getStringKey(r, "ProductId", -1, false)
+	if productID == "" {
+		productID, _ = getStringKey(r, "ProductCode", -1, false)
+	}
+	expectedVersion, _ := getStringKey(r, "Version", -1, false)
+	if expectedVersion == "" {
+		expectedVersion, _ = getStringKey(r, "PackageVersion", -1, false)
+	}
+
+	// If ProductCode or Version is not provided in resource settings, inspect the local MSI package file.
+	if (productID == "" || expectedVersion == "") && path != "" {
+		if pkgCode, pkgVer, _, err := dsc.GetMSIPackageInfoFunc(path); err == nil {
+			if productID == "" && pkgCode != "" {
+				productID = pkgCode
+			}
+			if expectedVersion == "" && pkgVer != "" {
+				expectedVersion = pkgVer
+			}
+		} else {
+			log.Printf("[DEBUG]: could not extract MSI properties from %s: %v", path, err)
+		}
+	}
+
+	if productID == "" && strings.HasPrefix(strings.TrimSpace(path), "{") && strings.HasSuffix(strings.TrimSpace(path), "}") {
+		productID = strings.TrimSpace(path)
+	}
+
+	if productID == "" && r.Directives.Description != "" {
+		for _, part := range strings.Fields(r.Directives.Description) {
+			trimmed := strings.TrimSpace(part)
+			if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") && len(trimmed) == 38 {
+				productID = trimmed
+				break
+			}
+		}
+	}
+
 	taskAlreadySuccessful := slices.Contains(t.Success, r.ID)
 
-	if !taskAlreadySuccessful || force {
-		// Acquire the Windows Installer's own Global\_MSIExecute mutex so this profile-driven
-		// MSI install/uninstall is serialized with any concurrent Self-Service MSI install,
-		// avoiding ERROR_INSTALL_ALREADY_RUNNING (1618).
-		msiMutexTimeout := 10 * time.Minute
-		if timeoutDuration > 0 {
-			msiMutexTimeout = timeoutDuration
+	// Determine if installation / uninstallation action should execute based on Windows Installer state
+	shouldExecute := !taskAlreadySuccessful || force
+	if productID != "" {
+		isInstalled, installedVersion, queryErr := dsc.IsMSIProductInstalledFunc(productID)
+		if queryErr != nil {
+			log.Printf("[WARN]: could not query Windows Installer state for product %s: %v", productID, queryErr)
+		} else {
+			if ensure == "Present" {
+				if isInstalled {
+					// Compliant if installed and versions match (or no specific version expected)
+					isCompliant := (expectedVersion == "" || installedVersion == "" || dsc.VersionsMatch(installedVersion, expectedVersion))
+					if isCompliant && !force {
+						log.Printf("[INFO]: MSI package %s (ProductCode: %s, Version: %s) is already installed; skipping installation", r.ID, productID, installedVersion)
+						if !taskAlreadySuccessful {
+							if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
+								log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
+							}
+						}
+						return nil, nil
+					}
+					// Version mismatch (upgrade required) or force requested:
+					log.Printf("[INFO]: MSI package %s is installed (version %s), but expected version is %s (force=%v); proceeding with installation", r.ID, installedVersion, expectedVersion, force)
+					if taskAlreadySuccessful {
+						_ = dsc.RemoveTaskFromSuccess(r.ID, taskControlPath, t)
+					}
+					shouldExecute = true
+				} else {
+					// Not installed in Windows Installer (or removed by user outside OpenUEM): restore product!
+					log.Printf("[INFO]: MSI package %s (ProductCode: %s) is not installed in Windows Installer; restoring package", r.ID, productID)
+					if taskAlreadySuccessful {
+						_ = dsc.RemoveTaskFromSuccess(r.ID, taskControlPath, t)
+					}
+					shouldExecute = true
+				}
+			} else { // ensure == "Absent"
+				if !isInstalled && !force {
+					log.Printf("[INFO]: MSI package %s (ProductCode: %s) is already absent from Windows Installer; skipping uninstallation", r.ID, productID)
+					if !taskAlreadySuccessful {
+						if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
+							log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
+						}
+					}
+					return nil, nil
+				}
+				shouldExecute = true
+			}
 		}
-		releaseMSIExecuteMutex, err := selfservice.WaitForMSIExecuteMutex(msiMutexTimeout)
-		if err != nil {
+	}
+
+	if !shouldExecute {
+		return nil, nil
+	}
+
+	// Acquire the Windows Installer own Global\_MSIExecute mutex so this profile-driven
+	// MSI install/uninstall is serialized with any concurrent Self-Service MSI install,
+	// avoiding ERROR_INSTALL_ALREADY_RUNNING (1618).
+	msiMutexTimeout := 10 * time.Minute
+	if timeoutDuration > 0 {
+		msiMutexTimeout = timeoutDuration
+	}
+	releaseMSIExecuteMutex, err := selfservice.WaitForMSIExecuteMutex(msiMutexTimeout)
+	if err != nil {
+		return &openuem_nats.TaskReport{
+			Name:    r.ID,
+			StdErr:  err.Error(),
+			Failed:  true,
+			EndTime: time.Now().Local().Format(time.RFC3339Nano),
+		}, nil
+	}
+	defer releaseMSIExecuteMutex()
+
+	if ensure == "Present" {
+		stdout, stderr, timedOut, err := dsc.InstallMSIPackage(path, arguments, logPath, timeoutArgs...)
+		if err != nil && !timedOut {
+			log.Printf("[ERROR]: could not install MSI package reason: %v", err)
+			combinedErr := stderr
+			if combinedErr != "" {
+				if err.Error() != "" && !strings.Contains(combinedErr, err.Error()) {
+					combinedErr = combinedErr + "\n" + err.Error()
+				}
+			} else {
+				combinedErr = err.Error()
+			}
 			return &openuem_nats.TaskReport{
 				Name:    r.ID,
-				StdErr:  err.Error(),
+				StdOut:  stdout,
+				StdErr:  combinedErr,
+				Timeout: timedOut,
 				Failed:  true,
 				EndTime: time.Now().Local().Format(time.RFC3339Nano),
 			}, nil
 		}
-		defer releaseMSIExecuteMutex()
 
-		if ensure == "Present" {
-			stdout, stderr, timedOut, err := dsc.InstallMSIPackage(path, arguments, logPath, timeoutArgs...)
-			if err != nil && !timedOut {
-				log.Printf("[ERROR]: could not install MSI package reason: %v", err)
-				combinedErr := stderr
-				if combinedErr != "" {
-					if err.Error() != "" && !strings.Contains(combinedErr, err.Error()) {
-						combinedErr = combinedErr + "\n" + err.Error()
-					}
-				} else {
-					combinedErr = err.Error()
-				}
-				return &openuem_nats.TaskReport{
-					Name:    r.ID,
-					StdOut:  stdout,
-					StdErr:  combinedErr,
-					Timeout: timedOut,
-					Failed:  true,
-					EndTime: time.Now().Local().Format(time.RFC3339Nano),
-				}, nil
-			}
-
-			if stderr == "" && !timedOut {
-				log.Printf("[INFO]: MSI package has been installed from %s", path)
-			}
-
-			taskReport := openuem_nats.TaskReport{
-				Name:    r.ID,
-				StdOut:  stdout,
-				StdErr:  stderr,
-				Timeout: timedOut,
-				Failed:  timedOut || stderr != "",
-				EndTime: time.Now().Local().Format(time.RFC3339Nano),
-			}
-
-			if stderr == "" && !timedOut {
-				if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
-					log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
-				}
-			}
-
-			return &taskReport, nil
-
-		} else {
-			stdout, stderr, timedOut, err := dsc.UninstallMSIPackage(path, arguments, logPath, timeoutArgs...)
-			if err != nil && !timedOut {
-				log.Printf("[ERROR]: could not uninstall MSI package reason: %v", err)
-				combinedErr := stderr
-				if combinedErr != "" {
-					if err.Error() != "" && !strings.Contains(combinedErr, err.Error()) {
-						combinedErr = combinedErr + "\n" + err.Error()
-					}
-				} else {
-					combinedErr = err.Error()
-				}
-				return &openuem_nats.TaskReport{
-					Name:    r.ID,
-					StdOut:  stdout,
-					StdErr:  combinedErr,
-					Timeout: timedOut,
-					Failed:  true,
-					EndTime: time.Now().Local().Format(time.RFC3339Nano),
-				}, nil
-			}
-
-			if stderr == "" && !timedOut {
-				log.Printf("[INFO]: MSI package %s has been uninstalled", path)
-			}
-
-			taskReport := openuem_nats.TaskReport{
-				Name:    r.ID,
-				StdOut:  stdout,
-				StdErr:  stderr,
-				Timeout: timedOut,
-				Failed:  timedOut || stderr != "",
-				EndTime: time.Now().Local().Format(time.RFC3339Nano),
-			}
-
-			if stderr == "" && !timedOut {
-				if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
-					log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
-				}
-			}
-
-			return &taskReport, nil
+		if stderr == "" && !timedOut {
+			log.Printf("[INFO]: MSI package has been installed from %s", path)
 		}
+
+		taskReport := openuem_nats.TaskReport{
+			Name:    r.ID,
+			StdOut:  stdout,
+			StdErr:  stderr,
+			Timeout: timedOut,
+			Failed:  timedOut || stderr != "",
+			EndTime: time.Now().Local().Format(time.RFC3339Nano),
+		}
+
+		if stderr == "" && !timedOut {
+			if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
+				log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
+			}
+		}
+
+		return &taskReport, nil
+
+	} else {
+		stdout, stderr, timedOut, err := dsc.UninstallMSIPackage(path, arguments, logPath, timeoutArgs...)
+		if err != nil && !timedOut {
+			log.Printf("[ERROR]: could not uninstall MSI package reason: %v", err)
+			combinedErr := stderr
+			if combinedErr != "" {
+				if err.Error() != "" && !strings.Contains(combinedErr, err.Error()) {
+					combinedErr = combinedErr + "\n" + err.Error()
+				}
+			} else {
+				combinedErr = err.Error()
+			}
+			return &openuem_nats.TaskReport{
+				Name:    r.ID,
+				StdOut:  stdout,
+				StdErr:  combinedErr,
+				Timeout: timedOut,
+				Failed:  true,
+				EndTime: time.Now().Local().Format(time.RFC3339Nano),
+			}, nil
+		}
+
+		if stderr == "" && !timedOut {
+			log.Printf("[INFO]: MSI package %s has been uninstalled", path)
+		}
+
+		taskReport := openuem_nats.TaskReport{
+			Name:    r.ID,
+			StdOut:  stdout,
+			StdErr:  stderr,
+			Timeout: timedOut,
+			Failed:  timedOut || stderr != "",
+			EndTime: time.Now().Local().Format(time.RFC3339Nano),
+		}
+
+		if stderr == "" && !timedOut {
+			if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
+				log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
+			}
+		}
+
+		return &taskReport, nil
 	}
-
-	return nil, nil
-
 }
 
 type PowerShellTask struct {

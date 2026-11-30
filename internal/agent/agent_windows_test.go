@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"slices"
 	"github.com/open-uem/openuem-agent/internal/agent/dsc"
 	"github.com/open-uem/wingetcfg/wingetcfg"
 )
@@ -170,4 +171,102 @@ func TestVerifyTrayBinary_ExistingExecutableReturnsTrue(t *testing.T) {
 	if !verifyTrayBinary(realExe) {
 		t.Fatalf("expected verifyTrayBinary to return true for real running binary %s", realExe)
 	}
+}
+
+func TestMSIPackageTask_WindowsInstallerStatusCheck(t *testing.T) {
+	origIsInstalled := dsc.IsMSIProductInstalledFunc
+	origGetPkgInfo := dsc.GetMSIPackageInfoFunc
+	defer func() {
+		dsc.IsMSIProductInstalledFunc = origIsInstalled
+		dsc.GetMSIPackageInfoFunc = origGetPkgInfo
+	}()
+
+	a := &Agent{}
+	tmpDir := t.TempDir()
+	taskControlPath := filepath.Join(tmpDir, "tasks.json")
+
+	t.Run("Compliant product already installed is not reinstalled", func(t *testing.T) {
+		dsc.IsMSIProductInstalledFunc = func(productCode string) (bool, string, error) {
+			if productCode == "{TEST-GUID-1}" {
+				return true, "1.2.3.0", nil
+			}
+			return false, "", nil
+		}
+
+		res := &wingetcfg.WinGetResource{
+			ID: "task_msi_install",
+			Settings: map[string]any{
+				"Ensure":    "Present",
+				"Path":      "C:\\packages\\test.msi",
+				"ProductId": "{TEST-GUID-1}",
+				"Version":   "1.2.3",
+			},
+		}
+
+		tc := &dsc.TaskControl{Success: []string{}}
+		report, err := a.MSIPackageTask(res, taskControlPath, tc, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if report != nil {
+			t.Fatalf("expected nil report (skipped without reinstall), got %+v", report)
+		}
+		if !slices.Contains(tc.Success, "task_msi_install") {
+			t.Errorf("expected task_msi_install to be marked successful in TaskControl")
+		}
+	})
+
+	t.Run("Removed product is restored on subsequent evaluation even if in tasks.json", func(t *testing.T) {
+		dsc.IsMSIProductInstalledFunc = func(productCode string) (bool, string, error) {
+			return false, "", nil // product was removed from Windows!
+		}
+
+		res := &wingetcfg.WinGetResource{
+			ID: "task_msi_restore",
+			Settings: map[string]any{
+				"Ensure":    "Present",
+				"Path":      "C:\\packages\\nonexistent_test.msi",
+				"ProductId": "{TEST-GUID-1}",
+				"Version":   "1.2.3",
+			},
+		}
+
+		tc := &dsc.TaskControl{Success: []string{"task_msi_restore"}}
+		report, err := a.MSIPackageTask(res, taskControlPath, tc, false)
+		// It attempted to execute the install because it was removed from Windows Installer!
+		if report == nil && err == nil {
+			t.Fatalf("expected install execution to be triggered for removed product, but was skipped")
+		}
+		// Also verify task_msi_restore was removed from Success
+		if slices.Contains(tc.Success, "task_msi_restore") {
+			t.Errorf("expected task_msi_restore to be removed from Success when uninstalled from OS")
+		}
+	})
+
+	t.Run("Absent product already absent is skipped", func(t *testing.T) {
+		dsc.IsMSIProductInstalledFunc = func(productCode string) (bool, string, error) {
+			return false, "", nil // already absent
+		}
+
+		res := &wingetcfg.WinGetResource{
+			ID: "task_msi_absent",
+			Settings: map[string]any{
+				"Ensure":    "Absent",
+				"Path":      "C:\\packages\\test.msi",
+				"ProductId": "{TEST-GUID-1}",
+			},
+		}
+
+		tc := &dsc.TaskControl{Success: []string{}}
+		report, err := a.MSIPackageTask(res, taskControlPath, tc, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if report != nil {
+			t.Fatalf("expected nil report (skipped without uninstall), got %+v", report)
+		}
+		if !slices.Contains(tc.Success, "task_msi_absent") {
+			t.Errorf("expected task_msi_absent to be marked successful in TaskControl")
+		}
+	})
 }
