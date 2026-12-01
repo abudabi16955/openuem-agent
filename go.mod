@@ -81,4 +81,4 @@ require (
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 )
 
-replace github.com/open-uem/nats => github.com/abudabi16955/nats v0.0.0-20261130204516-64cf1f94f953
+replace github.com/open-uem/nats => github.com/abudabi16955/nats v0.0.0-20261201062308-48df52d68fb0
