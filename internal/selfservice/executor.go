@@ -1,13 +1,46 @@
 package selfservice
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/anmitsu/go-shlex"
 )
+
+// msiRestartRequiredExitCode is the Windows Installer exit code that reports a
+// successful installation that needs a reboot to complete.
+const msiRestartRequiredExitCode = 3010
+
+// commandExitError carries the process exit code together with its output so
+// callers can tell a benign restart-required result apart from a failure.
+type commandExitError struct {
+	Code   int
+	Output string
+}
+
+func (e *commandExitError) Error() string {
+	return fmt.Sprintf("command execution failed (exit status %d): %s", e.Code, e.Output)
+}
+
+func exitCodeFromError(err error) int {
+	var commandErr *commandExitError
+	if errors.As(err, &commandErr) {
+		return commandErr.Code
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
+func isRestartRequiredExitCode(code int) bool {
+	return code == msiRestartRequiredExitCode
+}
 
 // Executor defines the interface for running package installations.
 type Executor interface {

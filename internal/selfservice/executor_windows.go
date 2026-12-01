@@ -5,6 +5,7 @@ package selfservice
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -154,6 +155,17 @@ func (e *WindowsExecutor) Execute(pkg PackageItem, localPath string, userTokens 
 	}
 
 	if execErr != nil {
+		// Windows Installer returns 3010 when the installation succeeded but a
+		// reboot is required to finish. Treat it as a success, like the DSC
+		// task path does, instead of reporting a failed deployment.
+		if isRestartRequiredExitCode(exitCodeFromError(execErr)) {
+			log.Printf("[INFO]: package %s installed successfully and requires a restart (exit code %d)", pkg.Name, msiRestartRequiredExitCode)
+			if output != "" {
+				output += "\n"
+			}
+			output += "The action completed successfully; a restart is required"
+			return output, nil
+		}
 		log.Printf("[WARN]: package %s execution failed: %v", pkg.Name, execErr)
 		return output, execErr
 	}
@@ -190,6 +202,10 @@ func (e *WindowsExecutor) runAsSystem(cmdPath string, args []string) (string, er
 	}
 
 	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return output, &commandExitError{Code: exitErr.ExitCode(), Output: output}
+		}
 		return output, fmt.Errorf("command execution failed (%w): %s", err, output)
 	}
 	return output, nil
@@ -361,7 +377,7 @@ func (e *WindowsExecutor) runAsUser(cmdPath string, args []string, userToken win
 
 	output := outBuf.String()
 	if exitCode != 0 {
-		return output, fmt.Errorf("user command execution failed (exit status %d): %s", exitCode, output)
+		return output, &commandExitError{Code: int(exitCode), Output: output}
 	}
 
 	return output, nil

@@ -1,9 +1,27 @@
 package selfservice
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 )
+
+func TestExitCodeFromErrorAndRestartRequired(t *testing.T) {
+	if got := exitCodeFromError(&commandExitError{Code: 3010}); got != 3010 {
+		t.Fatalf("exitCodeFromError = %d, want 3010", got)
+	}
+	if !isRestartRequiredExitCode(3010) {
+		t.Fatalf("exit code 3010 must be treated as restart required")
+	}
+	for _, code := range []int{0, 1, 1603, 1618} {
+		if isRestartRequiredExitCode(code) {
+			t.Fatalf("exit code %d must not be treated as restart required", code)
+		}
+	}
+	if got := exitCodeFromError(fmt.Errorf("plain error")); got != -1 {
+		t.Fatalf("exitCodeFromError(plain) = %d, want -1", got)
+	}
+}
 
 func TestBuildWingetArgs(t *testing.T) {
 	baseArgs := []string{
