@@ -116,7 +116,8 @@ func (q *InstallationQueue) Enqueue(pkg PackageItem, userTokens ...uintptr) (*In
 			existing.Status == StatusDownloading ||
 			existing.Status == StatusInstalling {
 			closeToken(userToken)
-			return existing, fmt.Errorf("package %s is already %s", pkg.Name, existing.Status)
+			cp := *existing
+			return &cp, fmt.Errorf("package %s is already %s", pkg.Name, existing.Status)
 		}
 	}
 
@@ -135,7 +136,10 @@ func (q *InstallationQueue) Enqueue(pkg PackageItem, userTokens ...uintptr) (*In
 	select {
 	case q.queueChan <- task:
 		log.Printf("[INFO]: enqueued package %s (%s) for installation [TaskID: %s]", pkg.Name, pkg.ID, task.ID)
-		return task, nil
+		// Return a snapshot instead of the live task: the worker mutates the
+		// queued task and callers serialize the returned value (IPC response).
+		cp := *task
+		return &cp, nil
 	default:
 		task.Status = StatusFailed
 		task.Error = "installation queue is full"
@@ -242,9 +246,12 @@ func (q *InstallationQueue) workerLoop() {
 
 func (q *InstallationQueue) processTask(task *InstallationTask) {
 	defer func() {
-		if task.UserToken != 0 {
-			closeToken(task.UserToken)
-			task.UserToken = 0
+		q.mu.Lock()
+		token := task.UserToken
+		task.UserToken = 0
+		q.mu.Unlock()
+		if token != 0 {
+			closeToken(token)
 		}
 	}()
 
