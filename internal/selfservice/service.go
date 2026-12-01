@@ -16,12 +16,15 @@ import (
 type ServiceConfig struct {
 	BaseDir        string
 	ConsoleBaseURL string
-	AgentCert      string
-	AgentKey       string
-	CACert         string
-	NATSConn       *nats.Conn
-	AgentUUID      string
-	RefreshReport  func()
+	// ServerCert and ServerKey are the agent services certificate used to
+	// authenticate against the package API. NATS keeps using the agent
+	// certificate configured on the agent itself.
+	ServerCert    string
+	ServerKey     string
+	CACert        string
+	NATSConn      *nats.Conn
+	AgentUUID     string
+	RefreshReport func()
 }
 
 // Service manages all self-service portal functionality inside openuem-agent.
@@ -56,22 +59,21 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		log.Printf("[WARN]: failed to init installed store: %v", err)
 	}
 
-	// Setup mTLS client for package downloads if certificates exist
+	// Setup the mTLS client used by the package API. The API authenticates the
+	// agent through the agent services certificate (server.cer/server.key),
+	// whose worker-issued description carries the agent hostname. The NATS
+	// connection keeps using the separate agent certificate.
 	var httpClient *http.Client
-	if cfg.AgentCert != "" && cfg.AgentKey != "" && cfg.CACert != "" {
-		if client, err := BuildMTLSClient(cfg.AgentCert, cfg.AgentKey, cfg.CACert); err == nil {
+	if cfg.ServerCert != "" && cfg.ServerKey != "" && cfg.CACert != "" {
+		if client, err := BuildMTLSClient(cfg.ServerCert, cfg.ServerKey, cfg.CACert); err == nil {
 			httpClient = client
 		} else {
-			log.Printf("[WARN]: failed to build mTLS client for selfservice: %v, falling back to default client", err)
-			httpClient = &http.Client{Timeout: 15 * time.Minute}
+			log.Printf("[WARN]: could not build package API mTLS client from server certificate %s and key %s: %v; package sync will fail until the agent services certificate is available", cfg.ServerCert, cfg.ServerKey, err)
+			httpClient = defaultPackageHTTPClient()
 		}
 	} else {
-		httpClient = &http.Client{
-			Timeout: 15 * time.Minute,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: false},
-			},
-		}
+		log.Printf("[WARN]: package API mTLS client certificate is incomplete (server cert %q, server key %q, CA %q); package sync will fail until the agent services certificate is available", cfg.ServerCert, cfg.ServerKey, cfg.CACert)
+		httpClient = defaultPackageHTTPClient()
 	}
 
 	cacheDir := filepath.Join(cfg.BaseDir, "cache")
@@ -176,6 +178,30 @@ func (s *Service) Stop() {
 	log.Println("[INFO]: Self-service service stopped")
 }
 
+func defaultPackageHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 15 * time.Minute,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: false},
+		},
+	}
+}
+
+// ReloadPackageHTTPClient rebuilds the package API mTLS client from the
+// configured agent services certificate. It is called when the certificate is
+// provisioned after self-service has already started.
+func (s *Service) ReloadPackageHTTPClient() error {
+	if s.downloader == nil {
+		return fmt.Errorf("self-service downloader is not initialized")
+	}
+	client, err := BuildMTLSClient(s.config.ServerCert, s.config.ServerKey, s.config.CACert)
+	if err != nil {
+		return fmt.Errorf("could not reload package API mTLS client: %w", err)
+	}
+	s.downloader.SetHTTPClient(client)
+	return nil
+}
+
 // SetConsoleBaseURL dynamically updates the console base URL for catalog sync and downloads.
 func (s *Service) SetConsoleBaseURL(url string) {
 	s.config.ConsoleBaseURL = url
@@ -208,7 +234,7 @@ func (s *Service) SyncCatalog() error {
 	}
 
 	log.Printf("[INFO]: syncing self-service catalog from %s", s.config.ConsoleBaseURL)
-	if err := s.catalogMgr.SyncFromConsole(s.config.ConsoleBaseURL, s.downloader.httpClient); err != nil {
+	if err := s.catalogMgr.SyncFromConsole(s.config.ConsoleBaseURL, s.downloader.HTTPClient()); err != nil {
 		log.Printf("[WARN]: failed to sync catalog from console: %v", err)
 		return err
 	}

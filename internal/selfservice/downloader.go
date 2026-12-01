@@ -58,8 +58,24 @@ func IsAllowedCacheSubdir(candidateDir string) bool {
 
 // Downloader handles secure package downloading, cache management, and checksum verification.
 type Downloader struct {
+	mu         sync.RWMutex
 	cacheDir   string
 	httpClient *http.Client
+}
+
+// HTTPClient returns the HTTP client used for console requests.
+func (d *Downloader) HTTPClient() *http.Client {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.httpClient
+}
+
+// SetHTTPClient replaces the HTTP client used for console requests. It is used
+// when the agent services certificate is provisioned after self-service start.
+func (d *Downloader) SetHTTPClient(client *http.Client) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.httpClient = client
 }
 
 // NewDownloader creates a new Downloader with strict cache directory permissions.
@@ -126,10 +142,11 @@ const DefaultConsolePort = 1323
 
 // DeriveConsoleURL derives a console HTTPS base URL from a NATS server address or host string.
 // Examples:
-//   "nats://192.168.1.140:4222" -> "https://192.168.1.140:1323"
-//   "192.168.1.140:4222"        -> "https://192.168.1.140:1323"
-//   "localhost"                 -> "https://localhost:1323"
-//   ""                          -> "https://localhost:1323"
+//
+//	"nats://192.168.1.140:4222" -> "https://192.168.1.140:1323"
+//	"192.168.1.140:4222"        -> "https://192.168.1.140:1323"
+//	"localhost"                 -> "https://localhost:1323"
+//	""                          -> "https://localhost:1323"
 func DeriveConsoleURL(natsServerAddr string) string {
 	raw := strings.TrimSpace(natsServerAddr)
 	if raw == "" {
@@ -220,7 +237,7 @@ func (d *Downloader) Download(pkg PackageItem, consoleBaseURL string) (string, e
 		return "", fmt.Errorf("failed to create download request: %w", err)
 	}
 
-	resp, err := d.httpClient.Do(req)
+	resp, err := d.HTTPClient().Do(req)
 	if err != nil {
 		return "", fmt.Errorf("download request failed: %w", err)
 	}

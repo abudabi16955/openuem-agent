@@ -693,6 +693,16 @@ func (a *Agent) AgentCertificateHandler(msg jetstream.Msg) {
 	}
 	log.Printf("[INFO]: Agent certificate saved in %s", keyPath)
 
+	// The self-service package client may have started before this certificate
+	// was provisioned; rebuild its mTLS client and refresh the catalog.
+	if a.SelfService != nil {
+		if err := a.SelfService.ReloadPackageHTTPClient(); err != nil {
+			log.Printf("[WARN]: could not reload self-service package client after certificate provisioning: %v", err)
+		} else {
+			go func() { _ = a.SelfService.SyncCatalog() }()
+		}
+	}
+
 	if err := msg.Ack(); err != nil {
 		log.Printf("[ERROR]: could not ACK message, reason: %v", err)
 	}
@@ -2443,9 +2453,27 @@ func (a *Agent) StartSelfService() {
 		log.Printf("[INFO]: ConsoleURL empty in config, derived fallback ConsoleURL %s from NATSServers", consoleURL)
 	}
 
+	// The package API authenticates the agent with the agent services
+	// certificate (server.cer/server.key), not the agent certificate used for
+	// NATS. Read it now and keep the expected paths even if the certificate is
+	// provisioned later.
+	a.GetServerCertificate()
+	serverCert := a.ServerCertPath
+	serverKey := a.ServerKeyPath
+	if serverCert == "" || serverKey == "" {
+		if wd, err := openuem_utils.GetWd(); err == nil {
+			if serverCert == "" {
+				serverCert = filepath.Join(wd, "certificates", "server.cer")
+			}
+			if serverKey == "" {
+				serverKey = filepath.Join(wd, "certificates", "server.key")
+			}
+		}
+	}
+
 	selfServiceCfg := selfservice.ServiceConfig{
-		AgentCert:      a.Config.AgentCert,
-		AgentKey:       a.Config.AgentKey,
+		ServerCert:     serverCert,
+		ServerKey:      serverKey,
 		CACert:         a.Config.CACert,
 		NATSConn:       a.NATSConnection,
 		AgentUUID:      a.Config.UUID,
