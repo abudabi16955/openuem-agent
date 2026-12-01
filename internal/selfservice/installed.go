@@ -137,6 +137,78 @@ func (s *InstalledStore) RemoveInstalled(packageID string) error {
 	return s.saveLocked()
 }
 
+// normalizeProductCode returns a comparable form of an MSI ProductCode so that
+// values read from the registry and from the store match regardless of case or
+// surrounding braces.
+func normalizeProductCode(productCode string) string {
+	code := strings.ToLower(strings.TrimSpace(productCode))
+	code = strings.TrimPrefix(code, "{")
+	code = strings.TrimSuffix(code, "}")
+	return code
+}
+
+// ReconcileInstalled drops records whose MSI product is no longer present in
+// the Windows uninstall registry, then persists the pruned store. The registry
+// is authoritative for MSI packages: a record left behind after an uninstall
+// (for example one performed outside OpenUEM) must not keep reporting the
+// package as installed. Records without a ProductCode are legacy entries that
+// cannot be verified reliably and are kept untouched.
+func (s *InstalledStore) ReconcileInstalled() error {
+	if !registryScanAuthoritative {
+		return nil
+	}
+
+	s.mu.RLock()
+	codes := make(map[string]struct{})
+	for _, rec := range s.records {
+		if code := strings.TrimSpace(rec.ProductCode); code != "" {
+			codes[code] = struct{}{}
+		}
+	}
+	s.mu.RUnlock()
+
+	if len(codes) == 0 {
+		return nil
+	}
+
+	present := make(map[string]bool, len(codes))
+	for code := range codes {
+		found, err := msiProductCodePresent(code)
+		if err != nil {
+			return fmt.Errorf("failed to check MSI product code %s in the registry: %w", code, err)
+		}
+		present[code] = found
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	changed := false
+	for id, rec := range s.records {
+		code := strings.TrimSpace(rec.ProductCode)
+		if code == "" {
+			continue
+		}
+		found, checked := present[code]
+		if !checked {
+			// The record was added after the snapshot; leave it for the next
+			// reconciliation instead of treating an unchecked code as missing.
+			continue
+		}
+		if found {
+			continue
+		}
+		log.Printf("[INFO]: dropping stale installed record %q (%s): MSI product %s is not present in the registry", rec.Name, id, code)
+		delete(s.records, id)
+		changed = true
+	}
+
+	if !changed {
+		return nil
+	}
+	return s.saveLocked()
+}
+
 // GetInstalled retrieves the record for a specific package ID.
 func (s *InstalledStore) GetInstalled(packageID string) (InstalledPackageRecord, bool) {
 	s.mu.RLock()

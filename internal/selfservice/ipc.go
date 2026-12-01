@@ -87,6 +87,7 @@ func (d *IPCDispatcher) Dispatch(req IPCRequest, userTokens ...uintptr) IPCRespo
 	switch req.Action {
 	case "get_catalog":
 		closeToken(userToken)
+		d.reconcileInstalled()
 		cat := d.catalogMgr.GetCatalog()
 		for i := range cat.Packages {
 			cat.Packages[i].InstalledVersion = DetectInstalledVersion(cat.Packages[i], d.installedStore)
@@ -103,6 +104,7 @@ func (d *IPCDispatcher) Dispatch(req IPCRequest, userTokens ...uintptr) IPCRespo
 				log.Printf("[WARN]: IPC catalog sync failed: %v", err)
 			}
 		}
+		d.reconcileInstalled()
 		cat := d.catalogMgr.GetCatalog()
 		for i := range cat.Packages {
 			cat.Packages[i].InstalledVersion = DetectInstalledVersion(cat.Packages[i], d.installedStore)
@@ -178,6 +180,18 @@ func (d *IPCDispatcher) Dispatch(req IPCRequest, userTokens ...uintptr) IPCRespo
 			Success: false,
 			Error:   fmt.Sprintf("unknown action: %s", req.Action),
 		}
+	}
+}
+
+// reconcileInstalled prunes installed records whose MSI product is no longer
+// present in the Windows uninstall registry before the catalog is rendered, so
+// the portal reports the real endpoint state instead of a stale entry.
+func (d *IPCDispatcher) reconcileInstalled() {
+	if d.installedStore == nil {
+		return
+	}
+	if err := d.installedStore.ReconcileInstalled(); err != nil {
+		log.Printf("[WARN]: could not reconcile installed packages with the registry: %v", err)
 	}
 }
 

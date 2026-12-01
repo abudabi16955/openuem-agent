@@ -166,6 +166,33 @@ func (q *InstallationQueue) GetStatusByPackageID(packageID string) JobStatus {
 	return StatusAvailable
 }
 
+// ClearPackageStatus forgets the in-memory installation task for a package so
+// that status queries stop reporting an installation that no longer exists on
+// the endpoint. It is used after a self-service uninstall and is safe to call
+// for unknown packages. Tasks that are still queued, downloading or installing
+// are left untouched.
+func (q *InstallationQueue) ClearPackageStatus(packageID string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	task, exists := q.packageTasks[packageID]
+	if !exists {
+		return
+	}
+
+	if task != nil {
+		switch task.Status {
+		case StatusQueued, StatusDownloading, StatusInstalling:
+			return
+		}
+	}
+
+	delete(q.packageTasks, packageID)
+	if task != nil {
+		delete(q.tasks, task.ID)
+	}
+}
+
 // GetAllTasks returns a list of all known installation tasks.
 func (q *InstallationQueue) GetAllTasks() []InstallationTask {
 	q.mu.RLock()

@@ -130,8 +130,10 @@ async function fetchStatuses() {
     const data = await res.json();
     if (data.success && data.tasks) {
       let edgeInstalledDetected = false;
+      const seenPackages = new Set();
 
       data.tasks.forEach(task => {
+        seenPackages.add(task.package_id);
         const prevStatus = statuses[task.package_id];
         statuses[task.package_id] = task.status;
 
@@ -157,7 +159,20 @@ async function fetchStatuses() {
         }
       });
 
-      if (edgeInstalledDetected) {
+      // Drop statuses for packages that no longer have a task (for example
+      // after a self-service uninstall) so a stale "installed" badge does not
+      // survive until the next full reload.
+      let staleStatusDetected = false;
+      Object.keys(statuses).forEach(pkgID => {
+        if (!seenPackages.has(pkgID)) {
+          delete statuses[pkgID];
+          staleStatusDetected = true;
+        }
+      });
+
+      // A vanished task means the installed state may have changed (uninstall),
+      // so refresh the catalog to recompute installed_version from the store.
+      if (edgeInstalledDetected || staleStatusDetected) {
         await fetchCatalog();
       } else {
         renderPackages();

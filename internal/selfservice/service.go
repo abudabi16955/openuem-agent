@@ -58,6 +58,11 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if err != nil {
 		log.Printf("[WARN]: failed to init installed store: %v", err)
 	}
+	if installedStore != nil {
+		if err := installedStore.ReconcileInstalled(); err != nil {
+			log.Printf("[WARN]: failed to reconcile installed packages with the registry: %v", err)
+		}
+	}
 
 	// Setup the mTLS client used by the package API. The API authenticates the
 	// agent through the agent services certificate (server.cer/server.key),

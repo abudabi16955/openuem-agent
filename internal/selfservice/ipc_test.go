@@ -137,3 +137,47 @@ func TestNamedPipeConstants(t *testing.T) {
 	assert.Equal(t, `\\.\pipe\OpenUEM_SelfService_IPC`, DefaultNamedPipeName)
 	assert.Equal(t, `\\.\pipe\openuem-selfservice`, LegacyNamedPipeName)
 }
+
+func TestIPCDispatcher_StatusAfterUninstall(t *testing.T) {
+	tempDir := t.TempDir()
+	cm, err := NewCatalogManager(tempDir)
+	require.NoError(t, err)
+
+	pkg := PackageItem{
+		ID:          "pkg-ss-uninstall",
+		Name:        "Self Service Uninstall",
+		Version:     "1.0",
+		PackageType: "winget",
+		Enabled:     true,
+	}
+	require.NoError(t, cm.UpdatePackages([]PackageItem{pkg}))
+
+	store, err := NewInstalledStore(filepath.Join(tempDir, "installed_packages.json"))
+	require.NoError(t, err)
+
+	exec := &mockExecutor{}
+	rep := &mockReporter{}
+	q := NewInstallationQueue(nil, exec, rep, "agent-test", "", store)
+	defer q.Stop()
+
+	dispatcher := NewIPCDispatcher(cm, q, store)
+
+	_, err = q.Enqueue(pkg)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return q.GetStatusByPackageID(pkg.ID) == StatusInstalled
+	}, 2*time.Second, 20*time.Millisecond)
+
+	resp := dispatcher.Dispatch(IPCRequest{Action: "get_status", PackageID: pkg.ID})
+	require.True(t, resp.Success)
+	assert.Equal(t, StatusInstalled, resp.Status)
+
+	// Simulate the console initiated uninstall: the installed record and the
+	// in-memory queue status are both invalidated.
+	svc := &Service{installedStore: store, queue: q}
+	svc.forgetInstalledPackage(pkg.ID)
+
+	resp = dispatcher.Dispatch(IPCRequest{Action: "get_status", PackageID: pkg.ID})
+	require.True(t, resp.Success)
+	assert.Equal(t, StatusAvailable, resp.Status, "/api/status must not return a stale installed status after uninstall")
+}
