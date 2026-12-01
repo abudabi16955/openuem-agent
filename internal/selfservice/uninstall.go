@@ -2,8 +2,37 @@ package selfservice
 
 import (
 	"fmt"
+	"log"
 	"strings"
 )
+
+// forgetInstalledPackage removes the durable installed record and invalidates
+// the in-memory installation status for the given package IDs. After a
+// self-service uninstall both sources must stop reporting the package as
+// installed: the installed store is the durable state used by the catalog, and
+// the queue status is served by /api/status to the portal.
+func (s *Service) forgetInstalledPackage(packageIDs ...string) {
+	if s == nil {
+		return
+	}
+
+	for _, raw := range packageIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+
+		if s.installedStore != nil {
+			if err := s.installedStore.RemoveInstalled(id); err != nil {
+				log.Printf("[WARN]: could not remove installed record for %s: %v", id, err)
+			}
+		}
+
+		if s.queue != nil {
+			s.queue.ClearPackageStatus(id)
+		}
+	}
+}
 
 // buildMSIUninstallArgs builds the msiexec arguments for a ProductCode based
 // uninstall. Self-service MSI packages are installed directly with msiexec and

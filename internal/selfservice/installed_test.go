@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestInstalledStore(t *testing.T) {
@@ -79,11 +80,11 @@ func TestDetectInstalledVersion_S17(t *testing.T) {
 	}()
 
 	mockRegistry := map[string]string{
-		"go":                              "1.21.4",
-		"7":                               "7.0.0",
-		"google chrome":                   "120.0.6099.109",
-		"7-zip 23.01 (x64 edition)":       "23.01",
-		"mozilla firefox (x64 pl)":        "121.0",
+		"go":                        "1.21.4",
+		"7":                         "7.0.0",
+		"google chrome":             "120.0.6099.109",
+		"7-zip 23.01 (x64 edition)": "23.01",
+		"mozilla firefox (x64 pl)":  "121.0",
 	}
 
 	scanRegistryInstalled = func() (map[string]string, error) {
@@ -134,4 +135,78 @@ func TestDetectInstalledVersion_S17(t *testing.T) {
 	}
 	firefoxVer := DetectInstalledVersion(firefoxPkg, nil)
 	assert.Equal(t, "121.0", firefoxVer)
+}
+
+func TestInstalledStore_ReconcileDropsStaleMSIRecord(t *testing.T) {
+	origAuthoritative := registryScanAuthoritative
+	origPresent := msiProductCodePresent
+	defer func() {
+		registryScanAuthoritative = origAuthoritative
+		msiProductCodePresent = origPresent
+	}()
+
+	registryScanAuthoritative = true
+	msiProductCodePresent = func(code string) (bool, error) {
+		return normalizeProductCode(code) == normalizeProductCode("{KEEP-0000}"), nil
+	}
+
+	storePath := filepath.Join(t.TempDir(), "installed_packages.json")
+	store, err := NewInstalledStore(storePath)
+	require.NoError(t, err)
+
+	keep := PackageItem{ID: "pkg-keep", Name: "Keep", Version: "1.0", PackageType: "msi"}
+	gone := PackageItem{ID: "pkg-gone", Name: "Gone", Version: "2.0", PackageType: "msi"}
+	require.NoError(t, store.RecordInstalledWithProductCode(keep, "{KEEP-0000}"))
+	require.NoError(t, store.RecordInstalledWithProductCode(gone, "{GONE-1111}"))
+
+	require.NoError(t, store.ReconcileInstalled())
+
+	_, ok := store.GetInstalled(keep.ID)
+	assert.True(t, ok, "record whose product is still in the registry must stay")
+	_, ok = store.GetInstalled(gone.ID)
+	assert.False(t, ok, "record whose MSI product is gone must be dropped")
+
+	reloaded, err := NewInstalledStore(storePath)
+	require.NoError(t, err)
+	_, ok = reloaded.GetInstalled(gone.ID)
+	assert.False(t, ok, "a stale record must not be recreated after reload")
+}
+
+func TestInstalledStore_ReconcileSkipsWhenRegistryNotAuthoritative(t *testing.T) {
+	origAuthoritative := registryScanAuthoritative
+	defer func() { registryScanAuthoritative = origAuthoritative }()
+	registryScanAuthoritative = false
+
+	store, err := NewInstalledStore(filepath.Join(t.TempDir(), "installed_packages.json"))
+	require.NoError(t, err)
+
+	pkg := PackageItem{ID: "pkg-msi", Name: "MSI", Version: "1.0", PackageType: "msi"}
+	require.NoError(t, store.RecordInstalledWithProductCode(pkg, "{ANY}"))
+
+	require.NoError(t, store.ReconcileInstalled())
+	_, ok := store.GetInstalled(pkg.ID)
+	assert.True(t, ok, "records must not be pruned when there is no authoritative registry")
+}
+
+func TestDetectInstalledVersion_AfterUninstall(t *testing.T) {
+	origScan := scanRegistryInstalled
+	defer func() { scanRegistryInstalled = origScan }()
+	scanRegistryInstalled = func() (map[string]string, error) {
+		return map[string]string{}, nil
+	}
+
+	store, err := NewInstalledStore(filepath.Join(t.TempDir(), "installed_packages.json"))
+	require.NoError(t, err)
+
+	pkg := PackageItem{ID: "pkg-removed", Name: "Removed Package", Version: "1.0", PackageType: "msi"}
+	require.NoError(t, store.RecordInstalledWithProductCode(pkg, "{REMOVED}"))
+
+	assert.Equal(t, "1.0", DetectInstalledVersion(pkg, store))
+
+	require.NoError(t, store.RemoveInstalled(pkg.ID))
+	assert.Empty(t, DetectInstalledVersion(pkg, store), "an uninstalled package must not be reported as installed")
+
+	reloaded, err := NewInstalledStore(store.filePath)
+	require.NoError(t, err)
+	assert.Empty(t, DetectInstalledVersion(pkg, reloaded), "reloading the store must not resurrect the package")
 }

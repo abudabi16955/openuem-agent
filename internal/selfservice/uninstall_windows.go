@@ -58,9 +58,10 @@ func (s *Service) UninstallSelfServiceMSI(packageID, packageName string) (stdout
 		log.Printf("[INFO]: self-service MSI package %s uninstalled and requires a restart", target.PackageID)
 	}
 
-	if err := s.installedStore.RemoveInstalled(target.PackageID); err != nil {
-		log.Printf("[WARN]: could not remove installed record for %s: %v", target.PackageID, err)
-	}
+	// Clear both the requested package ID and the ID stored in the record: the
+	// uninstall may have been resolved by package name, and the portal asks for
+	// status by the catalog package ID.
+	s.forgetInstalledPackage(packageID, target.PackageID)
 	return output, "", true, nil
 }
 

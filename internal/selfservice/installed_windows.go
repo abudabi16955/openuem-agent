@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	regUninstallKey         = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`
-	regUninstallKey32       = `SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall`
-	regProfileListKey       = `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`
+	regUninstallKey   = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`
+	regUninstallKey32 = `SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall`
+	regProfileListKey = `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`
 )
 
 // ScanRegistryInstalled scans Windows Uninstall registry keys (HKLM, HKCU, and Wow6432Node)
@@ -104,4 +104,63 @@ func getUserSIDsFromProfileList() []string {
 		}
 	}
 	return userSIDs
+}
+
+// registryScanAuthoritative is true on Windows: a missing uninstall registry
+// entry means the MSI product is not installed.
+var registryScanAuthoritative = true
+
+// msiProductCodePresent reports whether the Windows uninstall registry still
+// contains an entry for an MSI ProductCode. It enumerates the subkeys instead
+// of relying on DisplayVersion so products that do not publish a version are
+// not treated as missing.
+var msiProductCodePresent = productCodeInRegistry
+
+func productCodeInRegistry(productCode string) (bool, error) {
+	target := normalizeProductCode(productCode)
+	if target == "" {
+		return false, nil
+	}
+
+	hives := []uninstallRegistryHive{
+		{root: registry.LOCAL_MACHINE, path: regUninstallKey},
+		{root: registry.LOCAL_MACHINE, path: regUninstallKey32},
+		{root: registry.CURRENT_USER, path: regUninstallKey},
+		{root: registry.CURRENT_USER, path: regUninstallKey32},
+	}
+	for _, sid := range getUserSIDsFromProfileList() {
+		hives = append(hives,
+			uninstallRegistryHive{root: registry.USERS, path: fmt.Sprintf(`%s\%s`, sid, regUninstallKey)},
+			uninstallRegistryHive{root: registry.USERS, path: fmt.Sprintf(`%s\%s`, sid, regUninstallKey32)},
+		)
+	}
+
+	opened := false
+	for _, hive := range hives {
+		k, err := registry.OpenKey(hive.root, hive.path, registry.ENUMERATE_SUB_KEYS)
+		if err != nil {
+			continue
+		}
+		opened = true
+		names, err := k.ReadSubKeyNames(-1)
+		k.Close()
+		if err != nil {
+			continue
+		}
+		for _, name := range names {
+			if normalizeProductCode(name) == target {
+				return true, nil
+			}
+		}
+	}
+
+	if !opened {
+		return false, fmt.Errorf("could not open any uninstall registry hive")
+	}
+	return false, nil
+}
+
+type uninstallRegistryHive struct {
+	root registry.Key
+	path string
 }

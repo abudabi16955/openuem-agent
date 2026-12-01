@@ -190,3 +190,58 @@ func TestInstallationQueue_RecordInstalledBeforeStatusInstalled(t *testing.T) {
 
 	assert.True(t, recordedBeforeStatus, "Package must be recorded in installedStore BEFORE status becomes StatusInstalled")
 }
+
+func packageIDsFromTasks(tasks []InstallationTask) []string {
+	ids := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		ids = append(ids, task.PackageID)
+	}
+	return ids
+}
+
+func TestInstallationQueue_ClearPackageStatusAfterUninstall(t *testing.T) {
+	exec := &mockExecutor{}
+	rep := &mockReporter{}
+
+	q := NewInstallationQueue(nil, exec, rep, "agent-test", "")
+	defer q.Stop()
+
+	pkg := PackageItem{ID: "pkg-uninstall", Name: "Uninstall Package", PackageType: "winget"}
+
+	task, err := q.Enqueue(pkg)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return q.GetStatusByPackageID(pkg.ID) == StatusInstalled
+	}, 2*time.Second, 20*time.Millisecond)
+
+	require.Contains(t, packageIDsFromTasks(q.GetAllTasks()), pkg.ID)
+
+	q.ClearPackageStatus(pkg.ID)
+
+	assert.Equal(t, StatusAvailable, q.GetStatusByPackageID(pkg.ID), "status queries must not report installed after the package is uninstalled")
+	assert.NotContains(t, packageIDsFromTasks(q.GetAllTasks()), pkg.ID, "uninstalled package task must be forgotten")
+
+	_, found := q.GetTask(task.ID)
+	assert.False(t, found, "task for an uninstalled package must not be retrievable")
+}
+
+func TestInstallationQueue_ClearPackageStatusKeepsActiveTask(t *testing.T) {
+	exec := &mockExecutor{delay: 250 * time.Millisecond}
+	rep := &mockReporter{}
+
+	q := NewInstallationQueue(nil, exec, rep, "agent-test", "")
+	defer q.Stop()
+
+	pkg := PackageItem{ID: "pkg-active", Name: "Active Package", PackageType: "winget"}
+
+	_, err := q.Enqueue(pkg)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return q.GetStatusByPackageID(pkg.ID) != StatusAvailable
+	}, 2*time.Second, 5*time.Millisecond)
+
+	q.ClearPackageStatus(pkg.ID)
+	assert.NotEqual(t, StatusAvailable, q.GetStatusByPackageID(pkg.ID), "an in-flight installation must not be cleared")
+}
