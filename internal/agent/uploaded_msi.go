@@ -23,12 +23,22 @@ import (
 
 var uploadedMSILock sync.Mutex
 
-func uploadedMSIHTTPClient(cfg Config) (*http.Client, error) {
-	certificate, err := tls.LoadX509KeyPair(cfg.AgentCert, cfg.AgentKey)
-	if err != nil {
-		return nil, fmt.Errorf("load agent certificate: %w", err)
+// uploadedMSIHTTPClient builds the mTLS client used to download uploaded MSI
+// packages. The package API identifies the agent from the agent services
+// certificate, so server.cer/server.key must be used; the agent certificate
+// configured for NATS is intentionally not used here.
+func uploadedMSIHTTPClient(serverCert, serverKey, caCert string) (*http.Client, error) {
+	if serverCert == "" || serverKey == "" {
+		return nil, errors.New("uploaded MSI download requires the agent services certificate (server.cer/server.key), which is not available yet")
 	}
-	caPEM, err := os.ReadFile(cfg.CACert)
+	if caCert == "" {
+		return nil, errors.New("uploaded MSI download requires the CA certificate path")
+	}
+	certificate, err := tls.LoadX509KeyPair(serverCert, serverKey)
+	if err != nil {
+		return nil, fmt.Errorf("load agent services certificate %s: %w", serverCert, err)
+	}
+	caPEM, err := os.ReadFile(caCert)
 	if err != nil {
 		return nil, fmt.Errorf("read CA certificate: %w", err)
 	}

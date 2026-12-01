@@ -866,7 +866,8 @@ func (a *Agent) RunTasks(cfg wingetcfg.WinGetCfg, profileID int, uploadedMSI map
 		case wingetcfg.WinGetMSIPackageResource:
 			if descriptor, ok := uploadedMSI[resource.ID]; ok {
 				uploadedMSILock.Lock()
-				client, clientErr := uploadedMSIHTTPClient(a.Config)
+				a.GetServerCertificate()
+				client, clientErr := uploadedMSIHTTPClient(a.ServerCertPath, a.ServerKeyPath, a.Config.CACert)
 				if clientErr == nil {
 					cacheDir := filepath.Join(filepath.Dir(taskControlPath), "uploaded-msi")
 					var localPath string
