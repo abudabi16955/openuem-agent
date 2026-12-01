@@ -25,7 +25,7 @@ type IPCResponse struct {
 	Error   string             `json:"error,omitempty"`
 	Catalog *Catalog           `json:"catalog,omitempty"`
 	Task    *InstallationTask  `json:"task,omitempty"`
-	Tasks   []InstallationTask `json:"tasks,omitempty"`
+	Tasks   []InstallationTask `json:"tasks"`
 	Status  JobStatus          `json:"status,omitempty"`
 }
 
@@ -170,7 +170,12 @@ func (d *IPCDispatcher) Dispatch(req IPCRequest, userTokens ...uintptr) IPCRespo
 			return IPCResponse{Success: true, Status: st}
 		}
 
+		// Always return a JSON array so clients can treat an empty queue as a
+		// regular state instead of guessing whether `tasks` is missing.
 		tasks := d.queue.GetAllTasks()
+		if tasks == nil {
+			tasks = []InstallationTask{}
+		}
 		return IPCResponse{Success: true, Tasks: tasks}
 
 	default:

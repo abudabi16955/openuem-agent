@@ -128,58 +128,72 @@ async function fetchStatuses() {
       headers: authHeaders()
     });
     const data = await res.json();
-    if (data.success && data.tasks) {
-      let edgeInstalledDetected = false;
-      const seenPackages = new Set();
-
-      data.tasks.forEach(task => {
-        seenPackages.add(task.package_id);
-        const prevStatus = statuses[task.package_id];
-        statuses[task.package_id] = task.status;
-
-        if (task.status === "installed" || task.status === "failed") {
-          pendingInstalls.delete(task.package_id);
-        }
-
-        // Edge detection: only trigger on transition to installed that has not been handled yet
-        const taskKey = task.id || `${task.package_id}_${task.finished_at || task.status}`;
-        if (task.status === "installed" && !handledInstalledTasks.has(taskKey)) {
-          handledInstalledTasks.add(taskKey);
-
-          // Optimistically update installed version in UI immediately
-          const pkg = packages.find(p => p.id === task.package_id);
-          if (pkg) {
-            pkg.installed_version = pkg.version;
-          }
-
-          // Trigger catalog refresh strictly on edge transition
-          if (prevStatus && prevStatus !== "installed") {
-            edgeInstalledDetected = true;
-          }
-        }
-      });
-
-      // Drop statuses for packages that no longer have a task (for example
-      // after a self-service uninstall) so a stale "installed" badge does not
-      // survive until the next full reload.
-      let staleStatusDetected = false;
-      Object.keys(statuses).forEach(pkgID => {
-        if (!seenPackages.has(pkgID)) {
-          delete statuses[pkgID];
-          staleStatusDetected = true;
-        }
-      });
-
-      // A vanished task means the installed state may have changed (uninstall),
-      // so refresh the catalog to recompute installed_version from the store.
-      if (edgeInstalledDetected || staleStatusDetected) {
-        await fetchCatalog();
-      } else {
-        renderPackages();
-      }
+    if (data.success) {
+      await applyStatusResponse(data);
     }
   } catch (err) {
     console.error("Failed to fetch statuses:", err);
+  }
+}
+
+// Reconcile the UI with one /api/status response. An empty installation queue
+// is a valid state: the IPC layer may omit `tasks` (omitempty), so a missing or
+// non-array value is normalized to an empty list before diffing. Without this,
+// a completed uninstall would keep the previous "installed" status until a
+// full page reload.
+async function applyStatusResponse(data) {
+  const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+  let edgeInstalledDetected = false;
+  const seenPackages = new Set();
+
+  tasks.forEach(task => {
+    if (!task || !task.package_id) {
+      return;
+    }
+
+    seenPackages.add(task.package_id);
+    const prevStatus = statuses[task.package_id];
+    statuses[task.package_id] = task.status;
+
+    if (task.status === "installed" || task.status === "failed") {
+      pendingInstalls.delete(task.package_id);
+    }
+
+    // Edge detection: only trigger on transition to installed that has not been handled yet
+    const taskKey = task.id || `${task.package_id}_${task.finished_at || task.status}`;
+    if (task.status === "installed" && !handledInstalledTasks.has(taskKey)) {
+      handledInstalledTasks.add(taskKey);
+
+      // Optimistically update installed version in UI immediately
+      const pkg = packages.find(p => p.id === task.package_id);
+      if (pkg) {
+        pkg.installed_version = pkg.version;
+      }
+
+      // Trigger catalog refresh strictly on edge transition
+      if (prevStatus && prevStatus !== "installed") {
+        edgeInstalledDetected = true;
+      }
+    }
+  });
+
+  // Drop statuses for packages that no longer have a task (for example after a
+  // self-service uninstall) so a stale "installed" badge does not survive until
+  // the next full reload.
+  let staleStatusDetected = false;
+  Object.keys(statuses).forEach(pkgID => {
+    if (!seenPackages.has(pkgID)) {
+      delete statuses[pkgID];
+      staleStatusDetected = true;
+    }
+  });
+
+  // A vanished task means the installed state may have changed (uninstall),
+  // so refresh the catalog to recompute installed_version from the store.
+  if (edgeInstalledDetected || staleStatusDetected) {
+    await fetchCatalog();
+  } else {
+    renderPackages();
   }
 }
 
