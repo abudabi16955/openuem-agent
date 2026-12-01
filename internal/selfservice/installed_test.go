@@ -1,6 +1,7 @@
 package selfservice
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -209,4 +210,145 @@ func TestDetectInstalledVersion_AfterUninstall(t *testing.T) {
 	reloaded, err := NewInstalledStore(store.filePath)
 	require.NoError(t, err)
 	assert.Empty(t, DetectInstalledVersion(pkg, reloaded), "reloading the store must not resurrect the package")
+}
+
+func TestDetectInstalledVersion_LegacyMSIWithoutProductCode(t *testing.T) {
+	origAuthoritative := registryScanAuthoritative
+	origScan := scanRegistryInstalled
+	origPresent := msiProductCodePresent
+	defer func() {
+		registryScanAuthoritative = origAuthoritative
+		scanRegistryInstalled = origScan
+		msiProductCodePresent = origPresent
+	}()
+
+	registryScanAuthoritative = true
+	scanRegistryInstalled = func() (map[string]string, error) {
+		return map[string]string{}, nil
+	}
+	msiProductCodePresent = func(string) (bool, error) {
+		return false, nil
+	}
+
+	store, err := NewInstalledStore(filepath.Join(t.TempDir(), "installed_packages.json"))
+	require.NoError(t, err)
+
+	// Legacy record from an older agent: same name and version, no ProductCode.
+	legacy := PackageItem{ID: "legacy-id", Name: "E2E-SS-7zip-2409", Version: "24.09", PackageType: "msi"}
+	require.NoError(t, store.RecordInstalled(legacy))
+
+	catalogPkg := PackageItem{ID: "new-id", Name: "E2E-SS-7zip-2409", Version: "24.09", PackageType: "msi"}
+	assert.Empty(t, DetectInstalledVersion(catalogPkg, store),
+		"a legacy MSI record without ProductCode must not prove installation when the product is absent from the registry")
+}
+
+func TestDetectInstalledVersion_LegacyMSIConfirmedByRegistry(t *testing.T) {
+	origAuthoritative := registryScanAuthoritative
+	origScan := scanRegistryInstalled
+	origPresent := msiProductCodePresent
+	defer func() {
+		registryScanAuthoritative = origAuthoritative
+		scanRegistryInstalled = origScan
+		msiProductCodePresent = origPresent
+	}()
+
+	registryScanAuthoritative = true
+	scanRegistryInstalled = func() (map[string]string, error) {
+		return map[string]string{"e2e-ss-7zip-2409": "24.09"}, nil
+	}
+	msiProductCodePresent = func(string) (bool, error) {
+		return false, nil
+	}
+
+	store, err := NewInstalledStore(filepath.Join(t.TempDir(), "installed_packages.json"))
+	require.NoError(t, err)
+
+	legacy := PackageItem{ID: "legacy-id", Name: "E2E-SS-7zip-2409", Version: "24.09", PackageType: "msi"}
+	require.NoError(t, store.RecordInstalled(legacy))
+
+	catalogPkg := PackageItem{ID: "new-id", Name: "E2E-SS-7zip-2409", Version: "24.09", PackageType: "msi"}
+	assert.Equal(t, "24.09", DetectInstalledVersion(catalogPkg, store),
+		"a legacy record confirmed by the registry DisplayName must still be detected")
+}
+
+func TestDetectInstalledVersion_LegacyMSIRegistryScanErrorFailSafe(t *testing.T) {
+	origAuthoritative := registryScanAuthoritative
+	origScan := scanRegistryInstalled
+	origPresent := msiProductCodePresent
+	defer func() {
+		registryScanAuthoritative = origAuthoritative
+		scanRegistryInstalled = origScan
+		msiProductCodePresent = origPresent
+	}()
+
+	registryScanAuthoritative = true
+	scanRegistryInstalled = func() (map[string]string, error) {
+		return nil, errors.New("access denied while scanning the uninstall registry")
+	}
+	msiProductCodePresent = func(string) (bool, error) {
+		return false, errors.New("access denied")
+	}
+
+	store, err := NewInstalledStore(filepath.Join(t.TempDir(), "installed_packages.json"))
+	require.NoError(t, err)
+
+	legacy := PackageItem{ID: "legacy-id", Name: "Unverifiable MSI", Version: "1.0", PackageType: "msi"}
+	require.NoError(t, store.RecordInstalled(legacy))
+
+	catalogPkg := PackageItem{ID: "new-id", Name: "Unverifiable MSI", Version: "1.0", PackageType: "msi"}
+	assert.Empty(t, DetectInstalledVersion(catalogPkg, store),
+		"an unverifiable legacy MSI record must not report a false installed version")
+
+	require.NoError(t, store.ReconcileInstalled())
+	_, ok := store.GetInstalled(legacy.ID)
+	assert.True(t, ok, "reconciliation must not destroy records when the registry scan fails")
+}
+
+func TestDetectInstalledVersion_NonMSILegacyRecordKeepsStoreFallback(t *testing.T) {
+	origAuthoritative := registryScanAuthoritative
+	origScan := scanRegistryInstalled
+	defer func() {
+		registryScanAuthoritative = origAuthoritative
+		scanRegistryInstalled = origScan
+	}()
+
+	registryScanAuthoritative = true
+	scanRegistryInstalled = func() (map[string]string, error) {
+		return map[string]string{}, nil
+	}
+
+	store, err := NewInstalledStore(filepath.Join(t.TempDir(), "installed_packages.json"))
+	require.NoError(t, err)
+
+	legacy := PackageItem{ID: "legacy-exe", Name: "Legacy EXE App", Version: "2.0", PackageType: "exe"}
+	require.NoError(t, store.RecordInstalled(legacy))
+
+	catalogPkg := PackageItem{ID: "legacy-exe", Name: "Legacy EXE App", Version: "2.0", PackageType: "exe"}
+	assert.Equal(t, "2.0", DetectInstalledVersion(catalogPkg, store),
+		"non-MSI package types must keep the installed store fallback")
+}
+
+func TestInstalledStore_ReconcileKeepsRecordsWhenRegistryScanFails(t *testing.T) {
+	origAuthoritative := registryScanAuthoritative
+	origPresent := msiProductCodePresent
+	defer func() {
+		registryScanAuthoritative = origAuthoritative
+		msiProductCodePresent = origPresent
+	}()
+
+	registryScanAuthoritative = true
+	msiProductCodePresent = func(string) (bool, error) {
+		return false, errors.New("access denied")
+	}
+
+	store, err := NewInstalledStore(filepath.Join(t.TempDir(), "installed_packages.json"))
+	require.NoError(t, err)
+
+	pkg := PackageItem{ID: "pkg-msi", Name: "MSI App", Version: "1.0", PackageType: "msi"}
+	require.NoError(t, store.RecordInstalledWithProductCode(pkg, "{PRODUCT-0001}"))
+
+	err = store.ReconcileInstalled()
+	require.Error(t, err, "a failed registry scan must be reported")
+	_, ok := store.GetInstalled(pkg.ID)
+	assert.True(t, ok, "a failed registry scan must not prune installed records")
 }
