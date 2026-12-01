@@ -859,8 +859,12 @@ func (a *Agent) RunTasks(cfg wingetcfg.WinGetCfg, profileID int, uploadedMSI map
 				client, clientErr := uploadedMSIHTTPClient(a.Config)
 				if clientErr == nil {
 					cacheDir := filepath.Join(filepath.Dir(taskControlPath), "uploaded-msi")
+					consoleURL := uploadedMSIConsoleURL(a.Config)
+					if consoleURL != a.Config.ConsoleURL {
+						log.Printf("[INFO]: ConsoleURL empty in config, derived fallback ConsoleURL %s from NATSServers for uploaded MSI download", consoleURL)
+					}
 					var localPath string
-					localPath, clientErr = downloadUploadedMSI(context.Background(), client, a.Config.ConsoleURL, cacheDir, descriptor)
+					localPath, clientErr = downloadUploadedMSI(context.Background(), client, consoleURL, cacheDir, descriptor)
 					if clientErr == nil {
 						clientErr = secureUploadedMSI(localPath)
 					}

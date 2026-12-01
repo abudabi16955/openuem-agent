@@ -19,9 +19,25 @@ import (
 
 	"github.com/google/uuid"
 	openuem_nats "github.com/open-uem/nats"
+	"github.com/open-uem/openuem-agent/internal/selfservice"
 )
 
 var uploadedMSILock sync.Mutex
+
+// uploadedMSIConsoleURL returns the console base URL used for uploaded MSI
+// downloads. It prefers the configured ConsoleURL and, when that is empty,
+// derives one from NATSServers the same way StartSelfService does. When
+// neither is configured it returns an empty string so downloadUploadedMSI
+// keeps failing closed instead of silently talking to a local default.
+func uploadedMSIConsoleURL(cfg Config) string {
+	if cfg.ConsoleURL != "" {
+		return cfg.ConsoleURL
+	}
+	if strings.TrimSpace(cfg.NATSServers) == "" {
+		return ""
+	}
+	return selfservice.DeriveConsoleURL(cfg.NATSServers)
+}
 
 func uploadedMSIHTTPClient(cfg Config) (*http.Client, error) {
 	certificate, err := tls.LoadX509KeyPair(cfg.AgentCert, cfg.AgentKey)

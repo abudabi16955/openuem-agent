@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -104,5 +105,54 @@ func TestDownloadUploadedMSIRejectsInvalidPackageID(t *testing.T) {
 	descriptor.PackageID = "../escape"
 	if _, err := downloadUploadedMSI(context.Background(), server.Client(), server.URL, t.TempDir(), descriptor); err == nil {
 		t.Fatal("expected invalid package ID to be rejected")
+	}
+}
+
+type recordingRoundTripper struct {
+	requestURL string
+}
+
+func (r *recordingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.requestURL = req.URL.String()
+	return nil, errors.New("recorded request")
+}
+
+func TestUploadedMSIConsoleURL(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{name: "derives from NATS servers", cfg: Config{NATSServers: "nats://192.168.1.140:4222"}, want: "https://192.168.1.140:1323"},
+		{name: "configured ConsoleURL wins", cfg: Config{ConsoleURL: "https://console.example.com:1323", NATSServers: "nats://192.168.1.140:4222"}, want: "https://console.example.com:1323"},
+		{name: "nothing configured stays empty", cfg: Config{}, want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := uploadedMSIConsoleURL(tc.cfg); got != tc.want {
+				t.Fatalf("uploadedMSIConsoleURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUploadedMSIDownloadUsesDerivedConsoleURL(t *testing.T) {
+	data := []byte("valid-msi")
+	transport := &recordingRoundTripper{}
+	client := &http.Client{Transport: transport}
+	base := uploadedMSIConsoleURL(Config{NATSServers: "nats://192.168.1.140:4222"})
+	if _, err := downloadUploadedMSI(context.Background(), client, base, t.TempDir(), descriptorFor(data)); err == nil {
+		t.Fatal("expected recorded transport error")
+	}
+	want := "https://192.168.1.140:1323/api/v1/packages/download/df85a1a1-d4de-4ad1-b6df-feca970349d0"
+	if transport.requestURL != want {
+		t.Fatalf("download URL = %q, want %q", transport.requestURL, want)
+	}
+}
+
+func TestUploadedMSIConsoleURLFailsClosedWithoutConfig(t *testing.T) {
+	_, err := downloadUploadedMSI(context.Background(), http.DefaultClient, uploadedMSIConsoleURL(Config{}), t.TempDir(), descriptorFor([]byte("valid-msi")))
+	if err == nil || err.Error() != "trusted console URL must be an absolute HTTPS URL" {
+		t.Fatalf("expected fail-closed URL validation, got %v", err)
 	}
 }
