@@ -18,6 +18,8 @@ type InstalledPackageRecord struct {
 	PackageID   string    `json:"package_id"`
 	Name        string    `json:"name"`
 	Version     string    `json:"version"`
+	PackageType string    `json:"package_type,omitempty"`
+	ProductCode string    `json:"product_code,omitempty"`
 	InstalledAt time.Time `json:"installed_at"`
 }
 
@@ -102,6 +104,12 @@ func (s *InstalledStore) saveLocked() error {
 
 // RecordInstalled records or updates an installed package in the store.
 func (s *InstalledStore) RecordInstalled(pkg PackageItem) error {
+	return s.RecordInstalledWithProductCode(pkg, "")
+}
+
+// RecordInstalledWithProductCode records an installed package together with the
+// MSI ProductCode used later by console initiated uninstalls.
+func (s *InstalledStore) RecordInstalledWithProductCode(pkg PackageItem, productCode string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -109,9 +117,23 @@ func (s *InstalledStore) RecordInstalled(pkg PackageItem) error {
 		PackageID:   pkg.ID,
 		Name:        pkg.Name,
 		Version:     pkg.Version,
+		PackageType: pkg.PackageType,
+		ProductCode: strings.TrimSpace(productCode),
 		InstalledAt: time.Now(),
 	}
 
+	return s.saveLocked()
+}
+
+// RemoveInstalled removes an installed package record.
+func (s *InstalledStore) RemoveInstalled(packageID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.records[packageID]; !ok {
+		return nil
+	}
+	delete(s.records, packageID)
 	return s.saveLocked()
 }
 

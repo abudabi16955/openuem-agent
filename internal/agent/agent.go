@@ -514,10 +514,23 @@ func (a *Agent) UninstallPackageSubscribe() error {
 			return
 		}
 
-		if _, stderr, err := deploy.UninstallPackage(action); err != nil {
-			log.Printf("[ERROR]: could not uninstall package, reason: %v\n", err)
-			action.Failed = false
+		stdout, stderr, handled, uninstallErr := "", "", false, error(nil)
+		if a.SelfService != nil {
+			stdout, stderr, handled, uninstallErr = a.SelfService.UninstallSelfServiceMSI(action.PackageId, action.PackageName)
+		}
+		if !handled {
+			stdout, stderr, uninstallErr = deploy.UninstallPackage(action)
+		}
+		if uninstallErr != nil {
+			log.Printf("[ERROR]: could not uninstall package, reason: %v\n", uninstallErr)
+			action.Failed = true
 			action.Info = stderr
+			if action.Info == "" {
+				action.Info = stdout
+			}
+			if action.Info == "" {
+				action.Info = uninstallErr.Error()
+			}
 			if err := a.SendDeployResult(&action); err != nil {
 				log.Printf("[ERROR]: could not send deploy result to worker, reason: %v\n", err)
 			}
