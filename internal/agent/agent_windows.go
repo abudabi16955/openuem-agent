@@ -4,6 +4,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -26,16 +27,16 @@ import (
 	openuem_nats "github.com/open-uem/nats"
 	"github.com/open-uem/openuem-agent/internal/agent/dsc"
 	"github.com/open-uem/openuem-agent/internal/bitlocker"
-	"github.com/open-uem/openuem-agent/internal/selfservice"
 	"github.com/open-uem/openuem-agent/internal/commands/deploy"
-	"github.com/open-uem/openuem-agent/internal/commands/runtime"
 	rd "github.com/open-uem/openuem-agent/internal/commands/remote-desktop"
 	"github.com/open-uem/openuem-agent/internal/commands/report"
+	"github.com/open-uem/openuem-agent/internal/commands/runtime"
 	"github.com/open-uem/openuem-agent/internal/commands/sftp"
+	"github.com/open-uem/openuem-agent/internal/selfservice"
 	openuem_utils "github.com/open-uem/utils"
 	"github.com/open-uem/wingetcfg/wingetcfg"
-	"gopkg.in/yaml.v3"
 	"golang.org/x/sys/windows/registry"
+	"gopkg.in/yaml.v3"
 )
 
 func (a *Agent) Start() {
@@ -329,7 +330,8 @@ func (a *Agent) GetWingetConfigureProfiles() {
 	}
 
 	profileRequest := openuem_nats.CfgProfiles{
-		AgentID: a.Config.UUID,
+		AgentID:             a.Config.UUID,
+		SupportsUploadedMSI: true,
 	}
 
 	if a.Config.Debug {
@@ -381,6 +383,14 @@ func (a *Agent) ProcessProfileResponse(msg *nats.Msg, force bool) {
 			ProfileID: p.ProfileID,
 			Success:   true,
 		}
+		if p.UnsupportedReason != "" {
+			profileReport.Success = false
+			profileReport.Error = p.UnsupportedReason
+			if err := a.SendProfileReport(&profileReport); err != nil {
+				log.Printf("[ERROR]: could not report unsupported profile: %v", err)
+			}
+			continue
+		}
 
 		if a.Config.Debug {
 			log.Println("[DEBUG]: wingetcfg.profile to be unmarshalled")
@@ -412,7 +422,7 @@ func (a *Agent) ProcessProfileResponse(msg *nats.Msg, force bool) {
 
 		errData := ""
 
-		taskReports, err := a.ApplyConfiguration(p.ProfileID, cfg, p.Exclusions, p.Deployments, taskControl, taskControlPath, force)
+		taskReports, err := a.ApplyConfiguration(p.ProfileID, cfg, p.Exclusions, p.Deployments, p.UploadedMSI, taskControl, taskControlPath, force)
 		if err != nil {
 			log.Println("[ERROR]: could not apply profile")
 			profileReport.Error = err.Error()
@@ -461,7 +471,7 @@ func (a *Agent) ProcessProfileResponse(msg *nats.Msg, force bool) {
 
 }
 
-func (a *Agent) ApplyConfiguration(profileID int, config []byte, exclusions, deployments []string, taskControl *dsc.TaskControl, taskControlPath string, force bool) ([]openuem_nats.TaskReport, error) {
+func (a *Agent) ApplyConfiguration(profileID int, config []byte, exclusions, deployments []string, uploadedMSI map[string]openuem_nats.UploadedMSIPackage, taskControl *dsc.TaskControl, taskControlPath string, force bool) ([]openuem_nats.TaskReport, error) {
 	var cfg wingetcfg.WinGetCfg
 
 	// Unmarshall profile
@@ -503,7 +513,7 @@ func (a *Agent) ApplyConfiguration(profileID int, config []byte, exclusions, dep
 	}()
 
 	// Run tasks defined in the profile and report if profile was applied successfully
-	return a.RunTasks(cfg, profileID, taskControlPath, taskControl, force)
+	return a.RunTasks(cfg, profileID, uploadedMSI, taskControlPath, taskControl, force)
 }
 
 func (a *Agent) CheckIfCfgPackagesInstalled(cfg wingetcfg.WinGetCfg, installed string) {
@@ -815,7 +825,7 @@ func (a *Agent) ExecutePowerShellScript(script string, timeout ...time.Duration)
 	return "", "", false, nil
 }
 
-func (a *Agent) RunTasks(cfg wingetcfg.WinGetCfg, profileID int, taskControlPath string, taskControl *dsc.TaskControl, force bool) ([]openuem_nats.TaskReport, error) {
+func (a *Agent) RunTasks(cfg wingetcfg.WinGetCfg, profileID int, uploadedMSI map[string]openuem_nats.UploadedMSIPackage, taskControlPath string, taskControl *dsc.TaskControl, force bool) ([]openuem_nats.TaskReport, error) {
 	taskReports := []openuem_nats.TaskReport{}
 
 	for _, resource := range cfg.Properties.Resources {
@@ -844,6 +854,31 @@ func (a *Agent) RunTasks(cfg wingetcfg.WinGetCfg, profileID int, taskControlPath
 		case wingetcfg.WinGetLocalUserResource:
 			taskReport, err = a.LocalUserTask(resource, taskControlPath, taskControl, force)
 		case wingetcfg.WinGetMSIPackageResource:
+			if descriptor, ok := uploadedMSI[resource.ID]; ok {
+				uploadedMSILock.Lock()
+				client, clientErr := uploadedMSIHTTPClient(a.Config)
+				if clientErr == nil {
+					cacheDir := filepath.Join(filepath.Dir(taskControlPath), "uploaded-msi")
+					var localPath string
+					localPath, clientErr = downloadUploadedMSI(context.Background(), client, a.Config.ConsoleURL, cacheDir, descriptor)
+					if clientErr == nil {
+						clientErr = secureUploadedMSI(localPath)
+					}
+					if clientErr == nil {
+						settings := make(map[string]any, len(resource.Settings))
+						for key, value := range resource.Settings {
+							settings[key] = value
+						}
+						settings["Path"] = localPath
+						resource.Settings = settings
+					}
+				}
+				uploadedMSILock.Unlock()
+				if clientErr != nil {
+					err = clientErr
+					break
+				}
+			}
 			taskReport, err = a.MSIPackageTask(resource, taskControlPath, taskControl, force)
 		case wingetcfg.WinGetPackageResource:
 			taskReport, err = a.PackageManagementTask(resource, taskControlPath, taskControl, force)
@@ -1707,99 +1742,202 @@ func (a *Agent) MSIPackageTask(r *wingetcfg.WinGetResource, taskControlPath stri
 		timeoutArgs = append(timeoutArgs, timeoutDuration)
 	}
 
-	taskAlreadySuccessful := slices.Contains(t.Success, r.ID)
+	productID, _ := getStringKey(r, "ProductId", -1, false)
+	if productID == "" {
+		productID, _ = getStringKey(r, "ProductCode", -1, false)
+	}
+	expectedVersion, _ := getStringKey(r, "Version", -1, false)
+	if expectedVersion == "" {
+		expectedVersion, _ = getStringKey(r, "PackageVersion", -1, false)
+	}
 
-	if !taskAlreadySuccessful || force {
-		if ensure == "Present" {
-			stdout, stderr, timedOut, err := dsc.InstallMSIPackage(path, arguments, logPath, timeoutArgs...)
-			if err != nil && !timedOut {
-				log.Printf("[ERROR]: could not install MSI package reason: %v", err)
-				combinedErr := stderr
-				if combinedErr != "" {
-					if err.Error() != "" && !strings.Contains(combinedErr, err.Error()) {
-						combinedErr = combinedErr + "\n" + err.Error()
-					}
-				} else {
-					combinedErr = err.Error()
-				}
-				return &openuem_nats.TaskReport{
-					Name:    r.ID,
-					StdOut:  stdout,
-					StdErr:  combinedErr,
-					Timeout: timedOut,
-					Failed:  true,
-					EndTime: time.Now().Local().Format(time.RFC3339Nano),
-				}, nil
+	// If ProductCode or Version is not provided in resource settings, inspect the local MSI package file.
+	if (productID == "" || expectedVersion == "") && path != "" {
+		if pkgCode, pkgVer, _, err := dsc.GetMSIPackageInfoFunc(path); err == nil {
+			if productID == "" && pkgCode != "" {
+				productID = pkgCode
 			}
-
-			if stderr == "" && !timedOut {
-				log.Printf("[INFO]: MSI package has been installed from %s", path)
+			if expectedVersion == "" && pkgVer != "" {
+				expectedVersion = pkgVer
 			}
-
-			taskReport := openuem_nats.TaskReport{
-				Name:    r.ID,
-				StdOut:  stdout,
-				StdErr:  stderr,
-				Timeout: timedOut,
-				Failed:  timedOut || stderr != "",
-				EndTime: time.Now().Local().Format(time.RFC3339Nano),
-			}
-
-			if stderr == "" && !timedOut {
-				if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
-					log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
-				}
-			}
-
-			return &taskReport, nil
-
 		} else {
-			stdout, stderr, timedOut, err := dsc.UninstallMSIPackage(path, arguments, logPath, timeoutArgs...)
-			if err != nil && !timedOut {
-				log.Printf("[ERROR]: could not uninstall MSI package reason: %v", err)
-				combinedErr := stderr
-				if combinedErr != "" {
-					if err.Error() != "" && !strings.Contains(combinedErr, err.Error()) {
-						combinedErr = combinedErr + "\n" + err.Error()
-					}
-				} else {
-					combinedErr = err.Error()
-				}
-				return &openuem_nats.TaskReport{
-					Name:    r.ID,
-					StdOut:  stdout,
-					StdErr:  combinedErr,
-					Timeout: timedOut,
-					Failed:  true,
-					EndTime: time.Now().Local().Format(time.RFC3339Nano),
-				}, nil
-			}
-
-			if stderr == "" && !timedOut {
-				log.Printf("[INFO]: MSI package %s has been uninstalled", path)
-			}
-
-			taskReport := openuem_nats.TaskReport{
-				Name:    r.ID,
-				StdOut:  stdout,
-				StdErr:  stderr,
-				Timeout: timedOut,
-				Failed:  timedOut || stderr != "",
-				EndTime: time.Now().Local().Format(time.RFC3339Nano),
-			}
-
-			if stderr == "" && !timedOut {
-				if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
-					log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
-				}
-			}
-
-			return &taskReport, nil
+			log.Printf("[DEBUG]: could not extract MSI properties from %s: %v", path, err)
 		}
 	}
 
-	return nil, nil
+	if productID == "" && strings.HasPrefix(strings.TrimSpace(path), "{") && strings.HasSuffix(strings.TrimSpace(path), "}") {
+		productID = strings.TrimSpace(path)
+	}
 
+	if productID == "" && r.Directives.Description != "" {
+		for _, part := range strings.Fields(r.Directives.Description) {
+			trimmed := strings.TrimSpace(part)
+			if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") && len(trimmed) == 38 {
+				productID = trimmed
+				break
+			}
+		}
+	}
+
+	taskAlreadySuccessful := slices.Contains(t.Success, r.ID)
+
+	// Determine if installation / uninstallation action should execute based on Windows Installer state
+	shouldExecute := !taskAlreadySuccessful || force
+	if productID != "" {
+		isInstalled, installedVersion, queryErr := dsc.IsMSIProductInstalledFunc(productID)
+		if queryErr != nil {
+			log.Printf("[WARN]: could not query Windows Installer state for product %s: %v", productID, queryErr)
+		} else {
+			if ensure == "Present" {
+				if isInstalled {
+					// Compliant if installed and versions match (or no specific version expected)
+					isCompliant := expectedVersion == "" || (installedVersion != "" && dsc.VersionsMatch(installedVersion, expectedVersion))
+					if isCompliant && !force {
+						log.Printf("[INFO]: MSI package %s (ProductCode: %s, Version: %s) is already installed; skipping installation", r.ID, productID, installedVersion)
+						if !taskAlreadySuccessful {
+							if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
+								log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
+							}
+						}
+						return nil, nil
+					}
+					// Version mismatch (upgrade required) or force requested:
+					log.Printf("[INFO]: MSI package %s is installed (version %s), but expected version is %s (force=%v); proceeding with installation", r.ID, installedVersion, expectedVersion, force)
+					if taskAlreadySuccessful {
+						_ = dsc.RemoveTaskFromSuccess(r.ID, taskControlPath, t)
+					}
+					shouldExecute = true
+				} else {
+					// Not installed in Windows Installer (or removed by user outside OpenUEM): restore product!
+					log.Printf("[INFO]: MSI package %s (ProductCode: %s) is not installed in Windows Installer; restoring package", r.ID, productID)
+					if taskAlreadySuccessful {
+						_ = dsc.RemoveTaskFromSuccess(r.ID, taskControlPath, t)
+					}
+					shouldExecute = true
+				}
+			} else { // ensure == "Absent"
+				if !isInstalled && !force {
+					log.Printf("[INFO]: MSI package %s (ProductCode: %s) is already absent from Windows Installer; skipping uninstallation", r.ID, productID)
+					if !taskAlreadySuccessful {
+						if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
+							log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
+						}
+					}
+					return nil, nil
+				}
+				shouldExecute = true
+			}
+		}
+	}
+
+	if !shouldExecute {
+		return nil, nil
+	}
+
+	// Acquire the Windows Installer own Global\_MSIExecute mutex so this profile-driven
+	// MSI install/uninstall is serialized with any concurrent Self-Service MSI install,
+	// avoiding ERROR_INSTALL_ALREADY_RUNNING (1618).
+	msiMutexTimeout := 10 * time.Minute
+	if timeoutDuration > 0 {
+		msiMutexTimeout = timeoutDuration
+	}
+	releaseMSIExecuteMutex, err := selfservice.WaitForMSIExecuteMutex(msiMutexTimeout)
+	if err != nil {
+		return &openuem_nats.TaskReport{
+			Name:    r.ID,
+			StdErr:  err.Error(),
+			Failed:  true,
+			EndTime: time.Now().Local().Format(time.RFC3339Nano),
+		}, nil
+	}
+	defer releaseMSIExecuteMutex()
+
+	if ensure == "Present" {
+		stdout, stderr, timedOut, err := dsc.InstallMSIPackage(path, arguments, logPath, timeoutArgs...)
+		if err != nil && !timedOut {
+			log.Printf("[ERROR]: could not install MSI package reason: %v", err)
+			combinedErr := stderr
+			if combinedErr != "" {
+				if err.Error() != "" && !strings.Contains(combinedErr, err.Error()) {
+					combinedErr = combinedErr + "\n" + err.Error()
+				}
+			} else {
+				combinedErr = err.Error()
+			}
+			return &openuem_nats.TaskReport{
+				Name:    r.ID,
+				StdOut:  stdout,
+				StdErr:  combinedErr,
+				Timeout: timedOut,
+				Failed:  true,
+				EndTime: time.Now().Local().Format(time.RFC3339Nano),
+			}, nil
+		}
+
+		if stderr == "" && !timedOut {
+			log.Printf("[INFO]: MSI package has been installed from %s", path)
+		}
+
+		taskReport := openuem_nats.TaskReport{
+			Name:    r.ID,
+			StdOut:  stdout,
+			StdErr:  stderr,
+			Timeout: timedOut,
+			Failed:  timedOut || stderr != "",
+			EndTime: time.Now().Local().Format(time.RFC3339Nano),
+		}
+
+		if stderr == "" && !timedOut {
+			if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
+				log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
+			}
+		}
+
+		return &taskReport, nil
+
+	} else {
+		stdout, stderr, timedOut, err := dsc.UninstallMSIPackage(path, arguments, logPath, timeoutArgs...)
+		if err != nil && !timedOut {
+			log.Printf("[ERROR]: could not uninstall MSI package reason: %v", err)
+			combinedErr := stderr
+			if combinedErr != "" {
+				if err.Error() != "" && !strings.Contains(combinedErr, err.Error()) {
+					combinedErr = combinedErr + "\n" + err.Error()
+				}
+			} else {
+				combinedErr = err.Error()
+			}
+			return &openuem_nats.TaskReport{
+				Name:    r.ID,
+				StdOut:  stdout,
+				StdErr:  combinedErr,
+				Timeout: timedOut,
+				Failed:  true,
+				EndTime: time.Now().Local().Format(time.RFC3339Nano),
+			}, nil
+		}
+
+		if stderr == "" && !timedOut {
+			log.Printf("[INFO]: MSI package %s has been uninstalled", path)
+		}
+
+		taskReport := openuem_nats.TaskReport{
+			Name:    r.ID,
+			StdOut:  stdout,
+			StdErr:  stderr,
+			Timeout: timedOut,
+			Failed:  timedOut || stderr != "",
+			EndTime: time.Now().Local().Format(time.RFC3339Nano),
+		}
+
+		if stderr == "" && !timedOut {
+			if err := dsc.SetTaskAsSuccessfull(r.ID, taskControlPath, t); err != nil {
+				log.Printf("[INFO]: could not set task %s as successful in JSON control file", r.ID)
+			}
+		}
+
+		return &taskReport, nil
+	}
 }
 
 type PowerShellTask struct {
@@ -2166,7 +2304,13 @@ func (a *Agent) AgentRunTaskSubscribe() error {
 			log.Printf("[ERROR]: could not send the response to agent.windowstask message")
 		}
 
-		tasks, err := a.ApplyConfiguration(profileConfig.ProfileID, cfg, profileConfig.Exclusions, profileConfig.Exclusions, taskControl, taskControlPath, true)
+		if profileConfig.UnsupportedReason != "" {
+			profileReport.Error = profileConfig.UnsupportedReason
+			profileReport.Success = false
+			_ = a.SendProfileReport(&profileReport)
+			return
+		}
+		tasks, err := a.ApplyConfiguration(profileConfig.ProfileID, cfg, profileConfig.Exclusions, profileConfig.Exclusions, profileConfig.UploadedMSI, taskControl, taskControlPath, true)
 		if err != nil {
 			log.Println("[ERROR]: could not apply YAML Windows task file")
 			profileReport.Error = err.Error()
@@ -2226,7 +2370,6 @@ func (a *Agent) RunProfileSubscribe() error {
 	}
 	return nil
 }
-
 
 func (a *Agent) BitLockerForceEscrowSubscribe() error {
 	if a.NATSConnection == nil {

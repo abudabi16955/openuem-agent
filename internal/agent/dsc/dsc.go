@@ -75,6 +75,28 @@ func SetTaskAsSuccessfull(taskID string, taskControlPath string, t *TaskControl)
 	return nil
 }
 
+func RemoveTaskFromSuccess(taskID string, taskControlPath string, t *TaskControl) error {
+	idx := slices.Index(t.Success, taskID)
+	if idx == -1 {
+		return nil
+	}
+
+	t.Success = slices.Delete(t.Success, idx, idx+1)
+
+	out, err := json.Marshal(t)
+	if err != nil {
+		log.Printf("[ERROR]: could not marshal JSON data for the task control file, reason: %v", err)
+		return err
+	}
+
+	if err := os.WriteFile(taskControlPath, out, 0660); err != nil {
+		log.Printf("[ERROR]: could not write JSON data to the task control file, reason: %v", err)
+		return err
+	}
+
+	return nil
+}
+
 func SaveTaskControl(taskControlPath string, t *TaskControl) error {
 	out, err := json.Marshal(t)
 	if err != nil {
