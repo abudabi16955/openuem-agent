@@ -537,6 +537,33 @@ func (a *Agent) UninstallPackageSubscribe() error {
 			return
 		}
 
+		// A generic uninstall can report success while the package is still
+		// installed (for example winget 0x8A150014 "cannot be uninstalled").
+		// Only forget the durable record and queue status once an endpoint
+		// rescan proves the package is gone; otherwise report a failure so the
+		// portal never shows a false success or a stale "up to date".
+		if !handled && a.SelfService != nil {
+			confirmed, confirmErr := a.SelfService.ConfirmSelfServiceUninstalled(action.PackageId, action.PackageName)
+			if confirmErr != nil {
+				log.Printf("[ERROR]: could not confirm uninstall of package %s, reason: %v\n", action.PackageId, confirmErr)
+				action.Failed = true
+				action.Info = strings.TrimSpace(stdout)
+				if action.Info == "" {
+					action.Info = strings.TrimSpace(stderr)
+				}
+				if action.Info == "" {
+					action.Info = confirmErr.Error()
+				}
+				if err := a.SendDeployResult(&action); err != nil {
+					log.Printf("[ERROR]: could not send deploy result to worker, reason: %v\n", err)
+				}
+				return
+			}
+			if confirmed {
+				log.Printf("[INFO]: confirmed removal of package %s; cleared installed record and queue status", action.PackageId)
+			}
+		}
+
 		// Send deploy result if succesful
 		action.When = time.Now()
 		if err := a.SendDeployResult(&action); err != nil {

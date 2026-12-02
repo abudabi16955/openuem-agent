@@ -60,8 +60,9 @@ func (s *Service) UninstallSelfServiceMSI(packageID, packageName string) (stdout
 
 	// Clear both the requested package ID and the ID stored in the record: the
 	// uninstall may have been resolved by package name, and the portal asks for
-	// status by the catalog package ID.
-	s.forgetInstalledPackage(packageID, target.PackageID)
+	// status by the catalog package ID. The shared identity cleanup also clears
+	// a record addressed by display name.
+	s.forgetUninstalledIdentity(packageID, packageName)
 	return output, "", true, nil
 }
 
