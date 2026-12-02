@@ -116,14 +116,17 @@ func (q *InstallationQueue) Enqueue(pkg PackageItem, userTokens ...uintptr) (*In
 
 	// Prevent duplicate active installs of the same package
 	if existing, exists := q.packageTasks[pkg.ID]; exists {
-		if existing.Status == StatusQueued ||
-			existing.Status == StatusDownloading ||
-			existing.Status == StatusInstalling {
+		if isActiveStatus(existing.Status) {
 			closeToken(userToken)
 			cp := *existing
 			return &cp, fmt.Errorf("package %s is already %s", pkg.Name, existing.Status)
 		}
 	}
+
+	// A retry replaces the previous finished attempt atomically. Without this
+	// the failed task stays in q.tasks and /api/status reports both the old
+	// Failed entry and the new one for the same package_id.
+	q.pruneFinishedTasksLocked(pkg.ID)
 
 	task := &InstallationTask{
 		ID:        uuid.New().String(),
@@ -174,30 +177,42 @@ func (q *InstallationQueue) GetStatusByPackageID(packageID string) JobStatus {
 	return StatusAvailable
 }
 
-// ClearPackageStatus forgets the in-memory installation task for a package so
+// ClearPackageStatus forgets the in-memory installation tasks for a package so
 // that status queries stop reporting an installation that no longer exists on
 // the endpoint. It is used after a self-service uninstall and is safe to call
 // for unknown packages. Tasks that are still queued, downloading or installing
-// are left untouched.
+// are left untouched, and only the given package_id is affected.
 func (q *InstallationQueue) ClearPackageStatus(packageID string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	task, exists := q.packageTasks[packageID]
-	if !exists {
-		return
-	}
+	q.pruneFinishedTasksLocked(packageID)
+}
 
-	if task != nil {
-		switch task.Status {
-		case StatusQueued, StatusDownloading, StatusInstalling:
-			return
+// isActiveStatus reports whether a task is still owned by the worker and must
+// not be replaced or forgotten.
+func isActiveStatus(status JobStatus) bool {
+	switch status {
+	case StatusQueued, StatusDownloading, StatusInstalling:
+		return true
+	}
+	return false
+}
+
+// pruneFinishedTasksLocked removes every terminal task of packageID from both
+// indexes, leaving in-flight tasks and other packages untouched. Caller must
+// hold q.mu.
+func (q *InstallationQueue) pruneFinishedTasksLocked(packageID string) {
+	for id, task := range q.tasks {
+		if task != nil && task.PackageID == packageID && !isActiveStatus(task.Status) {
+			delete(q.tasks, id)
 		}
 	}
 
-	delete(q.packageTasks, packageID)
-	if task != nil {
-		delete(q.tasks, task.ID)
+	if task, exists := q.packageTasks[packageID]; exists {
+		if task == nil || !isActiveStatus(task.Status) {
+			delete(q.packageTasks, packageID)
+		}
 	}
 }
 
