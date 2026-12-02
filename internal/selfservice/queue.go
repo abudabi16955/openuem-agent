@@ -40,6 +40,10 @@ type InstallationTask struct {
 
 // InstallationQueue coordinates sequential FIFO processing of package installations.
 type InstallationQueue struct {
+	// stateMu serializes install completion with uninstall state cleanup so a
+	// removal confirmation cannot erase a package recorded by a concurrent
+	// install. Lock order: stateMu, then installedStore.mu/queue.mu.
+	stateMu        sync.Mutex
 	mu             sync.RWMutex
 	tasks          map[string]*InstallationTask
 	packageTasks   map[string]*InstallationTask
@@ -333,11 +337,16 @@ func (q *InstallationQueue) finishTask(task *InstallationTask, status JobStatus,
 	productCode := task.ProductCode
 	q.mu.RUnlock()
 
+	q.stateMu.Lock()
+
 	// Persist installed package record in installed_packages.json strictly BEFORE
 	// updating task.Status to StatusInstalled to eliminate race condition where
-	// frontend sees StatusInstalled before the package is recorded.
+	// frontend sees StatusInstalled before the package is recorded. The ARP
+	// identity captured here is the evidence a later uninstall needs to confirm
+	// removal from a complete registry scan.
 	if status == StatusInstalled && q.installedStore != nil {
-		if err := q.installedStore.RecordInstalledWithProductCode(task.Package, productCode); err != nil {
+		arpKeys := arpEvidenceKeys(task.Package)
+		if err := q.installedStore.RecordInstalledWithEvidence(task.Package, productCode, arpKeys); err != nil {
 			log.Printf("[WARN]: failed to record installed package %s: %v", task.Package.Name, err)
 		}
 	}
@@ -349,6 +358,8 @@ func (q *InstallationQueue) finishTask(task *InstallationTask, status JobStatus,
 	task.FinishedAt = &finished
 	taskCopy := *task
 	q.mu.Unlock()
+
+	q.stateMu.Unlock()
 
 	// Report deployment result to OpenUEM via NATS
 	if q.reporter != nil {
