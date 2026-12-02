@@ -547,12 +547,15 @@ func (a *Agent) UninstallPackageSubscribe() error {
 			if confirmErr != nil {
 				log.Printf("[ERROR]: could not confirm uninstall of package %s, reason: %v\n", action.PackageId, confirmErr)
 				action.Failed = true
-				action.Info = strings.TrimSpace(stdout)
-				if action.Info == "" {
-					action.Info = strings.TrimSpace(stderr)
+				// The uninstall command can print success text and still leave the
+				// package installed (winget 0x8A150014). Lead with the real
+				// confirmation reason, then keep the command output for context.
+				action.Info = confirmErr.Error()
+				if text := strings.TrimSpace(stdout); text != "" {
+					action.Info += "\n" + text
 				}
-				if action.Info == "" {
-					action.Info = confirmErr.Error()
+				if text := strings.TrimSpace(stderr); text != "" {
+					action.Info += "\n" + text
 				}
 				if err := a.SendDeployResult(&action); err != nil {
 					log.Printf("[ERROR]: could not send deploy result to worker, reason: %v\n", err)

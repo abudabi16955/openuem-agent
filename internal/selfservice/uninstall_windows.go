@@ -20,10 +20,12 @@ func (s *Service) UninstallSelfServiceMSI(packageID, packageName string) (stdout
 		return "", "", false, nil
 	}
 
-	record, found := s.installedStore.GetInstalled(packageID)
-	if !found && packageName != "" {
-		record, found = s.installedStore.GetInstalledByName(packageName)
-	}
+	// Resolve the durable record strictly: exact catalog ID first, and a display
+	// name only when it matches exactly one record. An ambiguous name must not
+	// select an arbitrary record; fall back to the catalog type/cached MSI code.
+	resolved := s.resolveInstalledRecord(packageID, packageName)
+	record := resolved.record
+	found := resolved.found
 
 	catalogType := ""
 	if pkg, ok := s.catalogMgr.FindPackage(packageID); ok {
@@ -58,11 +60,10 @@ func (s *Service) UninstallSelfServiceMSI(packageID, packageName string) (stdout
 		log.Printf("[INFO]: self-service MSI package %s uninstalled and requires a restart", target.PackageID)
 	}
 
-	// Clear both the requested package ID and the ID stored in the record: the
-	// uninstall may have been resolved by package name, and the portal asks for
-	// status by the catalog package ID. The shared identity cleanup also clears
-	// a record addressed by display name.
-	s.forgetUninstalledIdentity(packageID, packageName)
+	// Clear only the exact identities this request resolved to: the
+	// caller-supplied catalog ID and the resolved record ID. Never the display
+	// name, which may be shared by an unrelated package.
+	s.forgetInstalledPackage(uninstalledStateIDs(packageID, resolved)...)
 	return output, "", true, nil
 }
 

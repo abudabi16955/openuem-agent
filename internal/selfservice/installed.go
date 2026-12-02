@@ -13,13 +13,36 @@ import (
 
 var scanRegistryInstalled = ScanRegistryInstalled
 
+// RegistryScanResult is the outcome of an uninstall-registry scan. Apps maps
+// normalized uninstall subkey names and DisplayNames (lower-cased) to their
+// DisplayVersion; the value may be empty when an entry publishes no version.
+// Complete is true only when every required hive was enumerated without a
+// significant error. Errors keeps the per-hive failures for diagnostics.
+type RegistryScanResult struct {
+	Apps     map[string]string
+	Complete bool
+	Errors   []error
+}
+
+// scanRegistryInstalledDetailed is the scanner used by removal confirmation. It
+// reports coverage, unlike the version-detection wrapper that treats a partial
+// scan as best effort.
+var scanRegistryInstalledDetailed = ScanRegistryInstalledDetailed
+
 // InstalledPackageRecord stores metadata about an installed package.
 type InstalledPackageRecord struct {
-	PackageID   string    `json:"package_id"`
-	Name        string    `json:"name"`
-	Version     string    `json:"version"`
-	PackageType string    `json:"package_type,omitempty"`
-	ProductCode string    `json:"product_code,omitempty"`
+	PackageID   string `json:"package_id"`
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	PackageType string `json:"package_type,omitempty"`
+	ProductCode string `json:"product_code,omitempty"`
+	// ARPKeys records the normalized uninstall-registry keys that identified this
+	// package after a successful install. It is the evidence that makes absence
+	// from a later complete registry scan a valid removal proof for package types
+	// without an MSI ProductCode (exe, zip, winget). Empty means the package was
+	// never observed in the uninstall registry, so removal cannot be confirmed
+	// from the registry alone.
+	ARPKeys     []string  `json:"arp_keys,omitempty"`
 	InstalledAt time.Time `json:"installed_at"`
 }
 
@@ -110,8 +133,28 @@ func (s *InstalledStore) RecordInstalled(pkg PackageItem) error {
 // RecordInstalledWithProductCode records an installed package together with the
 // MSI ProductCode used later by console initiated uninstalls.
 func (s *InstalledStore) RecordInstalledWithProductCode(pkg PackageItem, productCode string) error {
+	return s.RecordInstalledWithEvidence(pkg, productCode, nil)
+}
+
+// RecordInstalledWithEvidence records an installed package together with the
+// MSI ProductCode and the uninstall-registry keys observed after installation.
+func (s *InstalledStore) RecordInstalledWithEvidence(pkg PackageItem, productCode string, arpKeys []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	cleanKeys := make([]string, 0, len(arpKeys))
+	seen := make(map[string]struct{}, len(arpKeys))
+	for _, key := range arpKeys {
+		key = normalizeRegistryKey(key)
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		cleanKeys = append(cleanKeys, key)
+	}
 
 	s.records[pkg.ID] = InstalledPackageRecord{
 		PackageID:   pkg.ID,
@@ -119,6 +162,7 @@ func (s *InstalledStore) RecordInstalledWithProductCode(pkg PackageItem, product
 		Version:     pkg.Version,
 		PackageType: pkg.PackageType,
 		ProductCode: strings.TrimSpace(productCode),
+		ARPKeys:     cleanKeys,
 		InstalledAt: time.Now(),
 	}
 
@@ -135,6 +179,12 @@ func (s *InstalledStore) RemoveInstalled(packageID string) error {
 	}
 	delete(s.records, packageID)
 	return s.saveLocked()
+}
+
+// normalizeRegistryKey returns the comparable form used for uninstall-registry
+// map keys: trimmed and lower-cased. Unicode case folding is handled by ToLower.
+func normalizeRegistryKey(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
 }
 
 // normalizeProductCode returns a comparable form of an MSI ProductCode so that
@@ -232,6 +282,33 @@ func (s *InstalledStore) GetInstalledByName(name string) (InstalledPackageRecord
 	return InstalledPackageRecord{}, false
 }
 
+// getInstalledByNameUnique returns the only record matching a package name
+// (case-insensitive) and how many records matched. Callers that delete state must
+// not use an arbitrary match: when several installed packages share a display
+// name the result is ambiguous and cleanup must fail closed.
+func (s *InstalledStore) getInstalledByNameUnique(name string) (InstalledPackageRecord, int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	clean := strings.ToLower(strings.TrimSpace(name))
+	if clean == "" {
+		return InstalledPackageRecord{}, 0
+	}
+
+	var match InstalledPackageRecord
+	count := 0
+	for _, rec := range s.records {
+		if strings.ToLower(strings.TrimSpace(rec.Name)) == clean {
+			count++
+			match = rec
+		}
+	}
+	if count == 1 {
+		return match, 1
+	}
+	return InstalledPackageRecord{}, count
+}
+
 // GetAllInstalled returns a map copy of all recorded installations.
 func (s *InstalledStore) GetAllInstalled() map[string]InstalledPackageRecord {
 	s.mu.RLock()
@@ -307,6 +384,93 @@ func DetectInstalledVersion(pkg PackageItem, store *InstalledStore) string {
 // isMSIPackage reports whether a catalog package is installed through MSI.
 func isMSIPackage(pkg PackageItem) bool {
 	return strings.EqualFold(strings.TrimSpace(pkg.PackageType), "msi")
+}
+
+// arpEvidenceKeys returns the normalized uninstall-registry keys that identify
+// pkg after a successful install. These keys are persisted in the installed
+// record so a later uninstall can prove that the package was visible in the
+// uninstall registry: only then does absence from a complete scan mean removal.
+// It returns nil when the platform or a partial scan cannot provide that proof,
+// which makes the later automatic cleanup fail closed instead of guessing.
+func arpEvidenceKeys(pkg PackageItem) []string {
+	if !registryScanAuthoritative {
+		return nil
+	}
+	scan, err := scanRegistryInstalledDetailed()
+	if err != nil || !scan.Complete {
+		return nil
+	}
+	return matchRegistryKeys(scan.Apps, pkg.ID, pkg.Name)
+}
+
+// matchRegistryKeys returns the keys in apps that identify a package by its
+// catalog ID or display name. Exact matches are preferred; a display name also
+// matches when the registry name has a version/architecture suffix. Matching is
+// anchored to the start of the registry name, so package "Code" does not match
+// an unrelated "Visual Studio Code" entry, and it is case-insensitive/unicode
+// aware through normalizeRegistryKey.
+func matchRegistryKeys(apps map[string]string, packageID, packageName string) []string {
+	candidates := []string{packageID, packageName}
+	seen := make(map[string]struct{})
+	result := make([]string, 0, 2)
+
+	add := func(key string) {
+		if key == "" {
+			return
+		}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		result = append(result, key)
+	}
+
+	for _, candidate := range candidates {
+		key := normalizeRegistryKey(candidate)
+		if key == "" {
+			continue
+		}
+		if _, ok := apps[key]; ok {
+			add(key)
+		}
+	}
+
+	// Display names may carry a version/architecture suffix; IDs must match
+	// exactly so a short catalog ID cannot prefix-match an unrelated subkey.
+	name := normalizeRegistryKey(packageName)
+	if name != "" {
+		for appKey := range apps {
+			if anchoredDisplayNameMatch(appKey, name) {
+				add(appKey)
+			}
+		}
+	}
+	return result
+}
+
+// anchoredDisplayNameMatch reports whether a registry display name refers to a
+// package with the given name. The package name must be the whole display name
+// or a leading token followed by a separator, so "7-Zip" matches
+// "7-zip 23.01 (x64 edition)" but "Code" does not match "Visual Studio Code".
+func anchoredDisplayNameMatch(display, name string) bool {
+	if display == "" || name == "" {
+		return false
+	}
+	if display == name {
+		return true
+	}
+	if !strings.HasPrefix(display, name) {
+		return false
+	}
+	rest := display[len(name):]
+	if rest == "" {
+		return true
+	}
+	switch rest[0] {
+	case ' ', '\t', '(', '[', '{', '-', '_', '/', '\\', ':', 'v', 'V':
+		return true
+	}
+	return false
 }
 
 // findInstalledRecord returns a store record with a version, preferring the
