@@ -246,19 +246,27 @@ func (s *InstalledStore) GetAllInstalled() map[string]InstalledPackageRecord {
 
 // DetectInstalledVersion performs hybrid detection by querying installed_packages.json
 // and scanning the Windows registry (HKLM, HKCU, and Wow6432Node Uninstall keys).
+// On Windows the registry is authoritative for MSI packages: a store record is
+// used only when the registry confirms that the product is still present.
+// Legacy MSI records without a ProductCode are confirmed by DisplayName, so they
+// cannot report a false "Up to date" for a product that is not installed. Other
+// package types keep the previous store fallback.
 func DetectInstalledVersion(pkg PackageItem, store *InstalledStore) string {
+	regApps, regErr := scanRegistryInstalled()
+
 	var versionStore string
-	if store != nil {
-		if rec, found := store.GetInstalled(pkg.ID); found && rec.Version != "" {
-			versionStore = rec.Version
-		} else if rec, found := store.GetInstalledByName(pkg.Name); found && rec.Version != "" {
+	if rec, found := findInstalledRecord(store, pkg.ID, pkg.Name); found && rec.Version != "" {
+		trustStore := !isMSIPackage(pkg) || !registryScanAuthoritative
+		if !trustStore {
+			trustStore = msiRecordConfirmed(rec, regApps, regErr)
+		}
+		if trustStore {
 			versionStore = rec.Version
 		}
 	}
 
 	var versionReg string
-	regApps, err := scanRegistryInstalled()
-	if err == nil && len(regApps) > 0 {
+	if regErr == nil && len(regApps) > 0 {
 		cleanPkgName := strings.ToLower(strings.TrimSpace(pkg.Name))
 		cleanPkgID := strings.ToLower(strings.TrimSpace(pkg.ID))
 
@@ -294,4 +302,45 @@ func DetectInstalledVersion(pkg PackageItem, store *InstalledStore) string {
 	}
 
 	return versionStore
+}
+
+// isMSIPackage reports whether a catalog package is installed through MSI.
+func isMSIPackage(pkg PackageItem) bool {
+	return strings.EqualFold(strings.TrimSpace(pkg.PackageType), "msi")
+}
+
+// findInstalledRecord returns a store record with a version, preferring the
+// exact package ID and falling back to the case-insensitive package name.
+func findInstalledRecord(store *InstalledStore, packageID, name string) (InstalledPackageRecord, bool) {
+	if store == nil {
+		return InstalledPackageRecord{}, false
+	}
+	if rec, found := store.GetInstalled(packageID); found && rec.Version != "" {
+		return rec, true
+	}
+	if rec, found := store.GetInstalledByName(name); found && rec.Version != "" {
+		return rec, true
+	}
+	return InstalledPackageRecord{}, false
+}
+
+// msiRecordConfirmed reports whether the Windows uninstall registry confirms an
+// MSI record. A record with a ProductCode is confirmed only when that product is
+// present. A legacy record without a ProductCode cannot prove an installation on
+// its own and must match a DisplayName from a successful registry scan.
+func msiRecordConfirmed(rec InstalledPackageRecord, regApps map[string]string, regErr error) bool {
+	if code := strings.TrimSpace(rec.ProductCode); code != "" {
+		present, err := msiProductCodePresent(code)
+		return err == nil && present
+	}
+
+	if regErr != nil || len(regApps) == 0 {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(rec.Name))
+	if name == "" {
+		return false
+	}
+	_, found := regApps[name]
+	return found
 }

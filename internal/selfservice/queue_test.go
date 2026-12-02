@@ -1,7 +1,11 @@
 package selfservice
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -244,4 +248,76 @@ func TestInstallationQueue_ClearPackageStatusKeepsActiveTask(t *testing.T) {
 
 	q.ClearPackageStatus(pkg.ID)
 	assert.NotEqual(t, StatusAvailable, q.GetStatusByPackageID(pkg.ID), "an in-flight installation must not be cleared")
+}
+
+// TestInstallationQueue_ConcurrentProductCodeSnapshot drives the worker while
+// other goroutines snapshot every mutable task field (GetAllTasks, GetTask,
+// GetStatusByPackageID) and re-enqueue the same package. It is meant to be run
+// under `go test -race`: the worker writes ProductCode after a successful MSI
+// installation and that write must be serialized with every snapshot.
+func TestInstallationQueue_ConcurrentProductCodeSnapshot(t *testing.T) {
+	cache := t.TempDir()
+	dl, err := NewDownloader(cache, nil)
+	require.NoError(t, err)
+
+	const id = "pkg-msi-race"
+	// Minimal OLE/CFBF header so the cached file passes ValidateInstaller. The
+	// ProductCode value is empty on non-Windows, but the field write still races
+	// if it is not synchronized.
+	buf := make([]byte, 512)
+	buf[0], buf[1], buf[2], buf[3] = 0xD0, 0xCF, 0x11, 0xE0
+	sum := sha256.Sum256(buf)
+
+	pkgDir := filepath.Join(cache, id)
+	require.NoError(t, os.MkdirAll(pkgDir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, id+".msi"), buf, 0600))
+
+	exec := &mockExecutor{delay: time.Millisecond}
+	q := NewInstallationQueue(dl, exec, &mockReporter{}, "agent-test", "")
+	defer q.Stop()
+
+	pkg := PackageItem{
+		ID:          id,
+		Name:        "MSI race probe",
+		PackageType: "msi",
+		SHA256:      hex.EncodeToString(sum[:]),
+		DownloadURL: "https://example.invalid/x.msi",
+	}
+
+	first, err := q.Enqueue(pkg)
+	require.NoError(t, err)
+	require.NotEmpty(t, first.ID)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = q.GetAllTasks()
+				_, _ = q.GetTask(first.ID)
+				_ = q.GetStatusByPackageID(id)
+				_, _ = q.Enqueue(pkg)
+			}
+		}()
+	}
+
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		_, _ = q.Enqueue(pkg)
+		time.Sleep(time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+
+	exec.mu.Lock()
+	executed := len(exec.executedList)
+	exec.mu.Unlock()
+	assert.Greater(t, executed, 0, "probe must actually reach the MSI ProductCode write path")
 }

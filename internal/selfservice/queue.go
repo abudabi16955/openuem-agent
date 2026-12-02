@@ -116,7 +116,8 @@ func (q *InstallationQueue) Enqueue(pkg PackageItem, userTokens ...uintptr) (*In
 			existing.Status == StatusDownloading ||
 			existing.Status == StatusInstalling {
 			closeToken(userToken)
-			return existing, fmt.Errorf("package %s is already %s", pkg.Name, existing.Status)
+			cp := *existing
+			return &cp, fmt.Errorf("package %s is already %s", pkg.Name, existing.Status)
 		}
 	}
 
@@ -135,7 +136,10 @@ func (q *InstallationQueue) Enqueue(pkg PackageItem, userTokens ...uintptr) (*In
 	select {
 	case q.queueChan <- task:
 		log.Printf("[INFO]: enqueued package %s (%s) for installation [TaskID: %s]", pkg.Name, pkg.ID, task.ID)
-		return task, nil
+		// Return a snapshot instead of the live task: the worker mutates the
+		// queued task and callers serialize the returned value (IPC response).
+		cp := *task
+		return &cp, nil
 	default:
 		task.Status = StatusFailed
 		task.Error = "installation queue is full"
@@ -214,9 +218,14 @@ func (q *InstallationQueue) Stop() {
 	for {
 		select {
 		case task := <-q.queueChan:
-			if task != nil && task.UserToken != 0 {
-				closeToken(task.UserToken)
+			if task != nil {
+				q.mu.Lock()
+				token := task.UserToken
 				task.UserToken = 0
+				q.mu.Unlock()
+				if token != 0 {
+					closeToken(token)
+				}
 			}
 		default:
 			return
@@ -242,9 +251,12 @@ func (q *InstallationQueue) workerLoop() {
 
 func (q *InstallationQueue) processTask(task *InstallationTask) {
 	defer func() {
-		if task.UserToken != 0 {
-			closeToken(task.UserToken)
-			task.UserToken = 0
+		q.mu.Lock()
+		token := task.UserToken
+		task.UserToken = 0
+		q.mu.Unlock()
+		if token != 0 {
+			closeToken(token)
 		}
 	}()
 
@@ -260,7 +272,10 @@ func (q *InstallationQueue) processTask(task *InstallationTask) {
 	// Download installer if not a winget package
 	if !strings.EqualFold(task.Package.PackageType, "winget") {
 		if q.downloader != nil {
-			localFilePath, err = q.downloader.Download(task.Package, q.consoleBaseURL)
+			q.mu.RLock()
+			consoleBaseURL := q.consoleBaseURL
+			q.mu.RUnlock()
+			localFilePath, err = q.downloader.Download(task.Package, consoleBaseURL)
 			if err != nil {
 				q.finishTask(task, StatusFailed, "", fmt.Sprintf("download failed: %v", err))
 				return
@@ -286,7 +301,10 @@ func (q *InstallationQueue) processTask(task *InstallationTask) {
 	q.mu.Unlock()
 
 	log.Printf("[INFO]: executing installation for package %s (%s)", task.Package.Name, task.Package.PackageType)
-	output, err := q.executor.Execute(task.Package, localFilePath, task.UserToken)
+	q.mu.RLock()
+	userToken := task.UserToken
+	q.mu.RUnlock()
+	output, err := q.executor.Execute(task.Package, localFilePath, userToken)
 	if err != nil {
 		log.Printf("[ERROR]: installation failed for package %s: %v", task.Package.Name, err)
 		q.finishTask(task, StatusFailed, output, err.Error())
@@ -294,7 +312,12 @@ func (q *InstallationQueue) processTask(task *InstallationTask) {
 	}
 
 	if strings.EqualFold(task.Package.PackageType, "msi") && localFilePath != "" {
-		task.ProductCode = MSIProductCode(localFilePath)
+		// Read the ProductCode outside the lock (file I/O) and publish it under
+		// q.mu like every other mutable InstallationTask field.
+		productCode := MSIProductCode(localFilePath)
+		q.mu.Lock()
+		task.ProductCode = productCode
+		q.mu.Unlock()
 	}
 
 	log.Printf("[INFO]: installation succeeded for package %s", task.Package.Name)
@@ -304,11 +327,17 @@ func (q *InstallationQueue) processTask(task *InstallationTask) {
 func (q *InstallationQueue) finishTask(task *InstallationTask, status JobStatus, output, errMsg string) {
 	finished := time.Now()
 
+	// Take a consistent snapshot of the mutable fields before touching the
+	// installed store. ProductCode is set by processTask under q.mu.
+	q.mu.RLock()
+	productCode := task.ProductCode
+	q.mu.RUnlock()
+
 	// Persist installed package record in installed_packages.json strictly BEFORE
 	// updating task.Status to StatusInstalled to eliminate race condition where
 	// frontend sees StatusInstalled before the package is recorded.
 	if status == StatusInstalled && q.installedStore != nil {
-		if err := q.installedStore.RecordInstalledWithProductCode(task.Package, task.ProductCode); err != nil {
+		if err := q.installedStore.RecordInstalledWithProductCode(task.Package, productCode); err != nil {
 			log.Printf("[WARN]: failed to record installed package %s: %v", task.Package.Name, err)
 		}
 	}

@@ -1,6 +1,7 @@
 package selfservice
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
@@ -180,4 +181,24 @@ func TestIPCDispatcher_StatusAfterUninstall(t *testing.T) {
 	resp = dispatcher.Dispatch(IPCRequest{Action: "get_status", PackageID: pkg.ID})
 	require.True(t, resp.Success)
 	assert.Equal(t, StatusAvailable, resp.Status, "/api/status must not return a stale installed status after uninstall")
+}
+
+func TestIPCDispatcher_EmptyStatusReturnsTasksArray(t *testing.T) {
+	cm, err := NewCatalogManager(t.TempDir())
+	require.NoError(t, err)
+
+	q := NewInstallationQueue(nil, &mockExecutor{}, &mockReporter{}, "agent-test", "")
+	defer q.Stop()
+
+	dispatcher := NewIPCDispatcher(cm, q)
+
+	resp := dispatcher.Dispatch(IPCRequest{Action: "get_status"})
+	require.True(t, resp.Success)
+	require.NotNil(t, resp.Tasks, "an empty queue must return an empty task list, not a nil slice")
+	assert.Empty(t, resp.Tasks)
+
+	raw, err := json.Marshal(resp)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"tasks":[]`,
+		"the IPC status contract must always expose a JSON array so clients can diff an empty queue")
 }
