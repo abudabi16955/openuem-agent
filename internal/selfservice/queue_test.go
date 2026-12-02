@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -491,4 +493,46 @@ func taskIsActiveForTest(status JobStatus) bool {
 		return true
 	}
 	return false
+}
+
+func TestSelfServiceEXEUsesExactPackageAndVerifiedLocalInstaller(t *testing.T) {
+	payload := append(buildRealisticPEHeader(128), []byte("sample EXE bytes")...)
+	hash := sha256.Sum256(payload)
+	pkg := PackageItem{
+		ID: "02eb384e-27a7-4144-90c9-35776c51968b", Name: "Example", PackageType: "exe", SourceType: "upload",
+		SHA256: hex.EncodeToString(hash[:]), SilentArgs: "/quiet", ExecContext: "system",
+	}
+	pkg.DownloadURL = "/api/v1/packages/download/" + pkg.ID
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != pkg.DownloadURL {
+			t.Errorf("unexpected download path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	downloader, err := NewDownloader(t.TempDir(), server.Client())
+	require.NoError(t, err)
+	executor := executorFunc(func(got PackageItem, path string, _ ...uintptr) (string, error) {
+		assert.Equal(t, pkg, got)
+		assert.Equal(t, ".exe", filepath.Ext(path))
+		content, err := os.ReadFile(path)
+		assert.Equal(t, payload, content)
+		return "EXE installer invoked", err
+	})
+	queue := NewInstallationQueue(downloader, executor, nil, "agent-test", server.URL)
+	defer queue.Stop()
+	job, err := queue.Enqueue(pkg)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		state, found := queue.GetTask(job.ID)
+		return found && state.Status == StatusInstalled && state.Output == "EXE installer invoked"
+	}, 2*time.Second, 20*time.Millisecond)
+}
+
+type executorFunc func(PackageItem, string, ...uintptr) (string, error)
+
+func (f executorFunc) Execute(pkg PackageItem, path string, tokens ...uintptr) (string, error) {
+	return f(pkg, path, tokens...)
 }
