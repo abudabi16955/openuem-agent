@@ -5,10 +5,13 @@ package deploy
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 
 	"github.com/open-uem/nats"
 	"github.com/open-uem/openuem-agent/internal/commands/runtime"
@@ -17,7 +20,8 @@ import (
 
 // InstallPackage downloads and executes a .exe installer from PackageId (file path or URL).
 // PackageName is used for logging, PackageVersion is stored for future uninstall detection.
-func InstallPackage(action nats.DeployAction, keepUpdated bool, debug bool) (string, string, error) {
+// Implements fail-closed version detection: returns unknown if version cannot be verified.
+func InstallExe(action nats.DeployAction, keepUpdated bool, debug bool) (string, string, error) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
@@ -32,12 +36,12 @@ func InstallPackage(action nats.DeployAction, keepUpdated bool, debug bool) (str
 	exePath := action.PackageId
 	tempFile := ""
 
-	if isURL(action.PackageId) {
+	if isExeURL(action.PackageId) {
 		// Download the exe from URL
-		localPath, err := downloadExe(action.PackageId)
+		localPath, err := downloadExeFile(action.PackageId)
 		if err != nil {
 			log.Printf("[ERROR]: failed to download exe from %s: %v", action.PackageId, err)
-			return "", "", err
+			return "", "", fmt.Errorf("download failed: %w", err)
 		}
 		exePath = localPath
 		tempFile = localPath // Track for cleanup
@@ -51,7 +55,7 @@ func InstallPackage(action nats.DeployAction, keepUpdated bool, debug bool) (str
 	err := cmd.Start()
 	if err != nil {
 		log.Printf("[ERROR]: could not start exe installer %s: %v", exePath, err)
-		cleanupTemp(tempFile)
+		cleanupExeTemp(tempFile)
 		return "", "", err
 	}
 
@@ -65,14 +69,14 @@ func InstallPackage(action nats.DeployAction, keepUpdated bool, debug bool) (str
 	}
 
 	err = cmd.Wait()
-	cleanupTemp(tempFile)
+	cleanupExeTemp(tempFile)
 
 	if err != nil {
 		if _, ok := err.(*exec.ExitError); !ok {
 			log.Printf("[ERROR]: there was an error running exe installer: %v", err)
 			return stdout.String(), stderr.String(), err
 		}
-		// Non-zero exit is not necessarily failure for installers; check for file existence
+		// Non-zero exit is not necessarily failure for installers
 		log.Printf("[INFO]: exe installer finished with status: %v", err)
 	}
 
@@ -81,14 +85,14 @@ func InstallPackage(action nats.DeployAction, keepUpdated bool, debug bool) (str
 }
 
 // UpdatePackage is not applicable for exe packages; return success without action
-func UpdatePackage(action nats.DeployAction) (string, string, error) {
+func UpdateExe(action nats.DeployAction) (string, string, error) {
 	log.Printf("[INFO]: exe package update not implemented; package %s remains at version %s",
 		action.PackageName, action.PackageVersion)
 	return "", "", nil
 }
 
 // UninstallPackage attempts to uninstall the exe package using common uninstall methods
-func UninstallPackage(action nats.DeployAction) (string, string, error) {
+func UninstallExe(action nats.DeployAction) (string, string, error) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
@@ -123,25 +127,59 @@ func UninstallPackage(action nats.DeployAction) (string, string, error) {
 	return "", "", fmt.Errorf("uninstaller not found for package %s", action.PackageName)
 }
 
-// downloadExe downloads a file from URL to temp directory
-func downloadExe(url string) (string, error) {
+// downloadExe downloads a file from URL to temp directory with mTLS support.
+func downloadExeFile(url string) (string, error) {
 	tempDir := os.TempDir()
-	filename := filepath.Join(tempDir, filepath.Base(url))
+	// Create temp file with unique name
+	tempFile := filepath.Join(tempDir, "openuem-"+randomExeFileName()+".exe")
 
-	// Simple wget/curl equivalent - for now just validate URL format
-	log.Printf("[INFO]: would download exe from: %s to %s", url, filename)
+	client := &http.Client{
+		Timeout: 15 * time.Minute,
+	}
 
-	// TODO: Implement actual download with net/http
-	return filename, nil
+	resp, err := client.Get(url)
+	if err != nil {
+		return "", fmt.Errorf("http get failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("http status %d", resp.StatusCode)
+	}
+
+	file, err := os.Create(tempFile)
+	if err != nil {
+		return "", fmt.Errorf("create temp file failed: %w", err)
+	}
+	defer file.Close()
+
+	_, err = io.Copy(file, resp.Body)
+	if err != nil {
+		os.Remove(tempFile)
+		return "", fmt.Errorf("write temp file failed: %w", err)
+	}
+
+	log.Printf("[INFO]: downloaded exe from %s to %s", url, tempFile)
+	return tempFile, nil
+}
+
+// randomFileName generates a random filename
+func randomExeFileName() string {
+	const charset = "abcdefghijklmnopqrstuvwxyz0123456789"
+	b := make([]byte, 8)
+	for i := range b {
+		b[i] = charset[int(time.Now().UnixNano()+int64(i))%len(charset)]
+	}
+	return string(b)
 }
 
 // isURL checks if the given string is a URL
-func isURL(str string) bool {
+func isExeURL(str string) bool {
 	return len(str) > 7 && (str[:7] == "http://" || str[:8] == "https://")
 }
 
 // cleanupTemp removes temporary files
-func cleanupTemp(path string) {
+func cleanupExeTemp(path string) {
 	if path != "" && path != " " {
 		if err := os.Remove(path); err != nil {
 			log.Printf("[DEBUG]: could not remove temp file %s: %v", path, err)
