@@ -387,6 +387,23 @@ func TestConfirmSelfServiceUninstalled_NoSubstringFalseMatch(t *testing.T) {
 	require.False(t, found)
 }
 
+// A leading prefix that is not a word boundary must not match either.
+func TestConfirmSelfServiceUninstalled_NoPrefixWordFalseMatch(t *testing.T) {
+	withRegistryScanResult(t, true, RegistryScanResult{
+		Apps:     map[string]string{"codeviewer": "1.0"},
+		Complete: true,
+	}, nil)
+
+	svc, store, q := newUninstallConfirmTestService(t)
+	pkg := PackageItem{ID: "pkg-code", Name: "Code", Version: "1.0", PackageType: "exe"}
+	recordWithARPEvidence(t, store, pkg, "code")
+	setQueueStatusForTest(q, pkg.ID, StatusInstalled)
+
+	cleared, err := svc.ConfirmSelfServiceUninstalled(pkg.ID, pkg.Name)
+	require.NoError(t, err)
+	require.True(t, cleared)
+}
+
 // In-flight installations must not be cleared even when the rescan cannot see
 // the package, matching ClearPackageStatus's active-task guard.
 func TestConfirmSelfServiceUninstalled_PreservesActiveTask(t *testing.T) {

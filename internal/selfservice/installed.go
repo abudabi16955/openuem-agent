@@ -467,8 +467,12 @@ func anchoredDisplayNameMatch(display, name string) bool {
 		return true
 	}
 	switch rest[0] {
-	case ' ', '\t', '(', '[', '{', '-', '_', '/', '\\', ':', 'v', 'V':
+	case ' ', '\t', '(', '[', '{', '-', '_', '/', '\\', ':':
 		return true
+	case 'v':
+		// A "v" prefix is only a version marker when a digit follows it, so
+		// "App" does not match an unrelated "AppViewer".
+		return len(rest) > 1 && rest[1] >= '0' && rest[1] <= '9'
 	}
 	return false
 }
