@@ -44,6 +44,42 @@ type resolvedInstalledRecord struct {
 	nameMatches int
 }
 
+// WingetUninstallTarget resolves the winget package identifier for a
+// self-service winget record. The caller-supplied package ID is the catalog
+// UUID used as the deployment row key, which winget cannot remove. The live
+// catalog source is preferred; the installed record keeps a copy so an
+// uninstall still works when the catalog entry is gone.
+func (s *Service) WingetUninstallTarget(packageID, packageName string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+
+	resolved := s.resolveInstalledRecord(packageID, packageName)
+
+	if s.catalogMgr != nil {
+		for _, id := range []string{strings.TrimSpace(packageID), resolved.record.PackageID} {
+			if id == "" {
+				continue
+			}
+			pkg, ok := s.catalogMgr.FindPackage(id)
+			if !ok || !strings.EqualFold(strings.TrimSpace(pkg.PackageType), "winget") {
+				continue
+			}
+			if target := strings.TrimSpace(wingetTargetID(*pkg)); target != "" {
+				return target, true
+			}
+		}
+	}
+
+	if resolved.found {
+		if target := strings.TrimSpace(resolved.record.WingetID); target != "" {
+			return target, true
+		}
+	}
+
+	return "", false
+}
+
 // resolveInstalledRecord resolves an uninstall request to a stored record. The
 // caller-supplied catalog ID is authoritative: when a record exists for it, the
 // display name is not consulted at all. A name is used only when it matches

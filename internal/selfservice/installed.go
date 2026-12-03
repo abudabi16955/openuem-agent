@@ -42,7 +42,11 @@ type InstalledPackageRecord struct {
 	// without an MSI ProductCode (exe, zip, winget). Empty means the package was
 	// never observed in the uninstall registry, so removal cannot be confirmed
 	// from the registry alone.
-	ARPKeys     []string  `json:"arp_keys,omitempty"`
+	ARPKeys []string `json:"arp_keys,omitempty"`
+	// WingetID is the catalog source (for example Notepad++.Notepad++) that
+	// winget must target when uninstalling this record. The catalog ID stays the
+	// deployment row key; it is not a valid winget package identifier.
+	WingetID    string    `json:"winget_id,omitempty"`
 	InstalledAt time.Time `json:"installed_at"`
 }
 
@@ -91,10 +95,28 @@ func (s *InstalledStore) load() error {
 			}
 			return nil
 		}
+		// Keep the unreadable file instead of silently discarding it. The next
+		// Save writes a fresh map, so the original bytes must survive in a
+		// quarantine file for manual recovery.
+		if quarantineErr := s.quarantineCorruptLocked(); quarantineErr != nil {
+			return fmt.Errorf("failed to unmarshal installed packages: %w (quarantine failed: %v)", err, quarantineErr)
+		}
 		return fmt.Errorf("failed to unmarshal installed packages: %w", err)
 	}
 
 	s.records = recs
+	return nil
+}
+
+// quarantineCorruptLocked renames an unreadable store file out of the way so a
+// later Save cannot overwrite the only copy. The suffix keeps the original
+// bytes recoverable. The caller must hold s.mu.
+func (s *InstalledStore) quarantineCorruptLocked() error {
+	target := fmt.Sprintf("%s.corrupt-%s", s.filePath, time.Now().UTC().Format("20060102T150405.000000000Z"))
+	if err := os.Rename(s.filePath, target); err != nil {
+		return err
+	}
+	log.Printf("[WARN]: quarantined unreadable installed packages store as %s", target)
 	return nil
 }
 
@@ -163,10 +185,21 @@ func (s *InstalledStore) RecordInstalledWithEvidence(pkg PackageItem, productCod
 		PackageType: pkg.PackageType,
 		ProductCode: strings.TrimSpace(productCode),
 		ARPKeys:     cleanKeys,
+		WingetID:    wingetRecordID(pkg),
 		InstalledAt: time.Now(),
 	}
 
 	return s.saveLocked()
+}
+
+// wingetRecordID keeps the winget package identifier needed by a later uninstall.
+// A catalog UUID is not a winget identifier, so only the catalog source is
+// stored, and only for winget packages.
+func wingetRecordID(pkg PackageItem) string {
+	if !strings.EqualFold(strings.TrimSpace(pkg.PackageType), "winget") {
+		return ""
+	}
+	return strings.TrimSpace(wingetTargetID(pkg))
 }
 
 // RemoveInstalled removes an installed package record.

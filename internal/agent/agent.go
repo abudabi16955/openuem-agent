@@ -519,7 +519,18 @@ func (a *Agent) UninstallPackageSubscribe() error {
 			stdout, stderr, handled, uninstallErr = a.SelfService.UninstallSelfServiceMSI(action.PackageId, action.PackageName)
 		}
 		if !handled {
-			stdout, stderr, uninstallErr = deploy.UninstallPackage(action)
+			// A self-service winget package is keyed by its catalog UUID in the
+			// deployment row. winget cannot remove that UUID, so resolve the
+			// catalog source for the command while the original action keeps the
+			// UUID for the deploy result.
+			execAction := action
+			if a.SelfService != nil {
+				if target, ok := a.SelfService.WingetUninstallTarget(action.PackageId, action.PackageName); ok && target != action.PackageId {
+					log.Printf("[INFO]: resolving winget uninstall target %q for package %s", target, action.PackageId)
+					execAction.PackageId = target
+				}
+			}
+			stdout, stderr, uninstallErr = deploy.UninstallPackage(execAction)
 		}
 		if uninstallErr != nil {
 			log.Printf("[ERROR]: could not uninstall package, reason: %v\n", uninstallErr)
