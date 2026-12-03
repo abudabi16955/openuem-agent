@@ -22,6 +22,7 @@ type PackageItem struct {
 	Publisher        string `json:"publisher,omitempty"`
 	Category         string `json:"category,omitempty"`
 	IconURL          string `json:"icon_url,omitempty"`
+	HasIcon          bool   `json:"has_icon,omitempty"`
 	PackageType      string `json:"package_type"` // msi, exe, zip, winget
 	SourceType       string `json:"source_type"`  // upload, https
 	SourceURL        string `json:"source_url,omitempty"`

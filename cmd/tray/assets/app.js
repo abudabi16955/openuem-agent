@@ -15,14 +15,41 @@ function authHeaders(extraHeaders = {}) {
   return headers;
 }
 
-function renderIcon(pkg) {
-  const iconUrl = (pkg.icon_url || "").trim();
-  const name = pkg.name || "";
+function escapeAttr(value) {
+  return String(value).replace(/[&"<>]/g, c => ({ "&": "&amp;", '"': "&quot;", "<": "&lt;", ">": "&gt;" }[c]));
+}
 
-  if (iconUrl) {
-    return `<img src="${iconUrl}" class="card-icon" alt="${name}">`;
+function renderIcon(pkg) {
+  const name = pkg.name || "";
+  const pkgId = pkg.id || pkg.ID || "";
+
+  // Icons are excluded from the catalog payload (a single base64 icon can far
+  // exceed the IPC frame limit). Render a placeholder and fetch it lazily.
+  if (!pkg.has_icon || !pkgId) {
+    return "";
   }
-  return "";
+  return `<img class="card-icon" data-icon-for="${escapeAttr(pkgId)}" alt="${escapeAttr(name)}">`;
+}
+
+async function hydrateIcons(container) {
+  if (!container || typeof container.querySelectorAll !== "function") {
+    return;
+  }
+  const icons = Array.from(container.querySelectorAll("img[data-icon-for]"));
+  await Promise.all(icons.map(async (img) => {
+    const pkgId = img.getAttribute("data-icon-for");
+    if (!pkgId) return;
+    try {
+      const res = await fetch("/api/icon?package_id=" + encodeURIComponent(pkgId), { headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.success && data.icon_url) {
+        img.src = data.icon_url;
+      }
+    } catch (e) {
+      // A missing icon must never block the catalog.
+    }
+  }));
 }
 
 function getStatusLabel(status) {
@@ -338,6 +365,8 @@ function renderPackages() {
 
     grid.appendChild(card);
   });
+
+  hydrateIcons(grid);
 }
 
 // 1-click install with debouncing

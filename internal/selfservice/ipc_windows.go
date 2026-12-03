@@ -126,7 +126,7 @@ func (s *IPCServer) listenLoop() {
 		handle, err := windows.CreateNamedPipe(
 			pipeW,
 			windows.PIPE_ACCESS_DUPLEX,
-			windows.PIPE_TYPE_MESSAGE|windows.PIPE_READMODE_MESSAGE|windows.PIPE_WAIT,
+			windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT,
 			windows.PIPE_UNLIMITED_INSTANCES,
 			65536,
 			65536,
@@ -166,14 +166,30 @@ func (s *IPCServer) listenLoop() {
 	}
 }
 
+// pipeConn adapts a blocking Windows Named Pipe handle to io.Reader/io.Writer so
+// the shared length-prefixed framing helpers can be reused.
+type pipeConn struct {
+	handle windows.Handle
+}
+
+func (c pipeConn) Read(p []byte) (int, error) {
+	var n uint32
+	err := windows.ReadFile(c.handle, p, &n, nil)
+	return int(n), err
+}
+
+func (c pipeConn) Write(p []byte) (int, error) {
+	var n uint32
+	err := windows.WriteFile(c.handle, p, &n, nil)
+	return int(n), err
+}
+
 func (s *IPCServer) handleConnection(handle windows.Handle) {
 	defer windows.CloseHandle(handle)
 
-	buf := make([]byte, 65536)
-	var bytesRead uint32
-
-	err := windows.ReadFile(handle, buf, &bytesRead, nil)
-	if err != nil || bytesRead == 0 {
+	message, err := readFrame(pipeConn{handle: handle})
+	if err != nil {
+		log.Printf("[WARN]: failed to read IPC frame from named pipe: %v", err)
 		return
 	}
 
@@ -185,10 +201,11 @@ func (s *IPCServer) handleConnection(handle windows.Handle) {
 	}
 
 	// S-16: Dispatch message passing client token directly (no global activeUserToken)
-	responseBytes := s.dispatcher.HandleMessage(buf[:bytesRead], uintptr(token))
+	responseBytes := s.dispatcher.HandleMessage(message, uintptr(token))
 
-	var bytesWritten uint32
-	_ = windows.WriteFile(handle, responseBytes, &bytesWritten, nil)
+	if err := writeFrame(pipeConn{handle: handle}, responseBytes); err != nil {
+		log.Printf("[WARN]: failed to write IPC frame to named pipe: %v", err)
+	}
 	_ = windows.FlushFileBuffers(handle)
 	_ = windows.DisconnectNamedPipe(handle)
 }
@@ -287,7 +304,7 @@ func callIPCPipe(pipeName string, req IPCRequest) (*IPCResponse, error) {
 	defer windows.CloseHandle(handle)
 
 	// Set message mode on handle
-	mode := uint32(windows.PIPE_READMODE_MESSAGE)
+	mode := uint32(windows.PIPE_READMODE_BYTE)
 	_ = windows.SetNamedPipeHandleState(handle, &mode, nil, nil)
 
 	data, err := json.Marshal(req)
@@ -295,19 +312,17 @@ func callIPCPipe(pipeName string, req IPCRequest) (*IPCResponse, error) {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	var bytesWritten uint32
-	if err := windows.WriteFile(handle, data, &bytesWritten, nil); err != nil {
+	if err := writeFrame(pipeConn{handle: handle}, data); err != nil {
 		return nil, fmt.Errorf("failed to write to named pipe: %w", err)
 	}
 
-	buf := make([]byte, 65536)
-	var bytesRead uint32
-	if err := windows.ReadFile(handle, buf, &bytesRead, nil); err != nil {
+	payload, err := readFrame(pipeConn{handle: handle})
+	if err != nil {
 		return nil, fmt.Errorf("failed to read from named pipe: %w", err)
 	}
 
 	var resp IPCResponse
-	if err := json.Unmarshal(buf[:bytesRead], &resp); err != nil {
+	if err := json.Unmarshal(payload, &resp); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal IPC response: %w", err)
 	}
 

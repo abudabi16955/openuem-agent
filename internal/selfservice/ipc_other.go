@@ -116,15 +116,17 @@ func (s *IPCServer) listenLoop() {
 func (s *IPCServer) handleConnection(conn net.Conn) {
 	defer conn.Close()
 
-	buf := make([]byte, 65536)
-	n, err := conn.Read(buf)
-	if err != nil && err != io.EOF {
+	message, err := readFrame(conn)
+	if err != nil {
+		if err != io.EOF {
+			log.Printf("[WARN]: failed to read IPC frame: %v", err)
+		}
 		return
 	}
 
-	if n > 0 {
-		responseBytes := s.dispatcher.HandleMessage(buf[:n])
-		_, _ = conn.Write(responseBytes)
+	responseBytes := s.dispatcher.HandleMessage(message)
+	if err := writeFrame(conn, responseBytes); err != nil {
+		log.Printf("[WARN]: failed to write IPC frame: %v", err)
 	}
 }
 
@@ -143,18 +145,17 @@ func CallIPC(socketPath string, req IPCRequest) (*IPCResponse, error) {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	if _, err := conn.Write(data); err != nil {
+	if err := writeFrame(conn, data); err != nil {
 		return nil, fmt.Errorf("failed to write request: %w", err)
 	}
 
-	buf := make([]byte, 65536)
-	n, err := conn.Read(buf)
-	if err != nil && err != io.EOF {
+	payload, err := readFrame(conn)
+	if err != nil {
 		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 
 	var resp IPCResponse
-	if err := json.Unmarshal(buf[:n], &resp); err != nil {
+	if err := json.Unmarshal(payload, &resp); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 

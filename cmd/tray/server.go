@@ -116,6 +116,27 @@ func StartTrayServer(preferredPort int) (*TrayServer, error) {
 		_ = json.NewEncoder(w).Encode(resp)
 	}))
 
+	// API: Get Package Icon (lazy, one icon per request)
+	// Icons are excluded from the catalog payload because a single base64 icon
+	// can be far larger than the IPC frame limit; the UI fetches them on demand.
+	mux.HandleFunc("/api/icon", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		resp, err := selfservice.CallIPC("", selfservice.IPCRequest{
+			Action:    "get_icon",
+			PackageID: r.URL.Query().Get("package_id"),
+		})
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+
 	// API: Install Package
 	mux.HandleFunc("/api/install", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
