@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -332,6 +333,7 @@ func (a *Agent) GetWingetConfigureProfiles() {
 	profileRequest := openuem_nats.CfgProfiles{
 		AgentID:             a.Config.UUID,
 		SupportsUploadedMSI: true,
+		SupportsUploadedEXE: true,
 	}
 
 	if a.Config.Debug {
@@ -359,7 +361,13 @@ func (a *Agent) GetWingetConfigureProfiles() {
 	a.ProcessProfileResponse(msg, false)
 }
 
+// Scheduled and on-demand profiles share the task control file.
+var windowsProfileTasksMu sync.Mutex
+
 func (a *Agent) ProcessProfileResponse(msg *nats.Msg, force bool) {
+	windowsProfileTasksMu.Lock()
+	defer windowsProfileTasksMu.Unlock()
+
 	profiles := []openuem_nats.ProfileConfig{}
 
 	if a.Config.Debug {
@@ -422,7 +430,7 @@ func (a *Agent) ProcessProfileResponse(msg *nats.Msg, force bool) {
 
 		errData := ""
 
-		taskReports, err := a.ApplyConfiguration(p.ProfileID, cfg, p.Exclusions, p.Deployments, p.UploadedMSI, taskControl, taskControlPath, force)
+		taskReports, err := a.ApplyConfiguration(p.ProfileID, cfg, p.Exclusions, p.Deployments, p.UploadedMSI, p.UploadedEXE, taskControl, taskControlPath, force)
 		if err != nil {
 			log.Println("[ERROR]: could not apply profile")
 			profileReport.Error = err.Error()
@@ -471,7 +479,7 @@ func (a *Agent) ProcessProfileResponse(msg *nats.Msg, force bool) {
 
 }
 
-func (a *Agent) ApplyConfiguration(profileID int, config []byte, exclusions, deployments []string, uploadedMSI map[string]openuem_nats.UploadedMSIPackage, taskControl *dsc.TaskControl, taskControlPath string, force bool) ([]openuem_nats.TaskReport, error) {
+func (a *Agent) ApplyConfiguration(profileID int, config []byte, exclusions, deployments []string, uploadedMSI map[string]openuem_nats.UploadedMSIPackage, uploadedEXE map[string]openuem_nats.UploadedEXEPackage, taskControl *dsc.TaskControl, taskControlPath string, force bool) ([]openuem_nats.TaskReport, error) {
 	var cfg wingetcfg.WinGetCfg
 
 	// Unmarshall profile
@@ -513,7 +521,12 @@ func (a *Agent) ApplyConfiguration(profileID int, config []byte, exclusions, dep
 	}()
 
 	// Run tasks defined in the profile and report if profile was applied successfully
-	return a.RunTasks(cfg, profileID, uploadedMSI, taskControlPath, taskControl, force)
+	reports, err := a.RunTasks(cfg, profileID, uploadedMSI, taskControlPath, taskControl, force)
+	if err != nil || len(uploadedEXE) == 0 {
+		return reports, err
+	}
+	exeReports := a.runUploadedEXEProfileTasks(profileID, uploadedEXE, taskControlPath, taskControl, force, a.executeUploadedEXE)
+	return append(reports, exeReports...), nil
 }
 
 func (a *Agent) CheckIfCfgPackagesInstalled(cfg wingetcfg.WinGetCfg, installed string) {
@@ -2278,6 +2291,9 @@ func (a *Agent) AgentRunTaskSubscribe() error {
 			return
 		}
 
+		windowsProfileTasksMu.Lock()
+		defer windowsProfileTasksMu.Unlock()
+
 		// Read task control file
 		cwd, err := openuem_utils.GetWd()
 		if err != nil {
@@ -2321,7 +2337,7 @@ func (a *Agent) AgentRunTaskSubscribe() error {
 			_ = a.SendProfileReport(&profileReport)
 			return
 		}
-		tasks, err := a.ApplyConfiguration(profileConfig.ProfileID, cfg, profileConfig.Exclusions, profileConfig.Exclusions, profileConfig.UploadedMSI, taskControl, taskControlPath, true)
+		tasks, err := a.ApplyConfiguration(profileConfig.ProfileID, cfg, profileConfig.Exclusions, profileConfig.Exclusions, profileConfig.UploadedMSI, nil, taskControl, taskControlPath, true)
 		if err != nil {
 			log.Println("[ERROR]: could not apply YAML Windows task file")
 			profileReport.Error = err.Error()
@@ -2364,13 +2380,27 @@ func (a *Agent) RunProfileSubscribe() error {
 			log.Printf("[ERROR]: could not respond to console request to run a profile, reason: %v", err)
 		}
 
-		msg, err := a.NATSConnection.Request("wingetcfg.profiles", msg.Data, 5*time.Minute)
+		var req openuem_nats.CfgProfiles
+		if err := json.Unmarshal(msg.Data, &req); err != nil {
+			log.Printf("[ERROR]: could not decode profile request: %v", err)
+			return
+		}
+		req.AgentID = a.Config.UUID
+		req.SupportsUploadedMSI = true
+		req.SupportsUploadedEXE = true
+		data, err := json.Marshal(req)
+		if err != nil {
+			log.Printf("[ERROR]: could not encode profile request: %v", err)
+			return
+		}
+		msg, err = a.NATSConnection.Request("wingetcfg.profiles", data, 5*time.Minute)
 		if err != nil {
 			log.Printf("[ERROR]: could not send request to agent worker, reason: %v", err)
 			if err := a.Config.SetRestartRequiredFlag(); err != nil {
 				log.Printf("[ERROR]: could not set restart required flag, reason: %v\n", err)
 				return
 			}
+			return
 		}
 
 		a.ProcessProfileResponse(msg, true)

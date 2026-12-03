@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -56,18 +57,22 @@ func uploadedMSIHTTPClient(serverCert, serverKey, caCert string) (*http.Client, 
 }
 
 func downloadUploadedMSI(ctx context.Context, client *http.Client, consoleBaseURL, cacheDir string, descriptor openuem_nats.UploadedMSIPackage) (string, error) {
+	return downloadUploadedInstaller(ctx, client, consoleBaseURL, cacheDir, descriptor.PackageID, descriptor.SHA256, descriptor.Size, ".msi")
+}
+
+func downloadUploadedInstaller(ctx context.Context, client *http.Client, consoleBaseURL, cacheDir, packageID, checksum string, size int64, extension string) (string, error) {
 	base, err := url.Parse(strings.TrimSuffix(consoleBaseURL, "/"))
 	if err != nil || base.Scheme != "https" || base.Host == "" {
 		return "", errors.New("trusted console URL must be an absolute HTTPS URL")
 	}
-	if _, err := uuid.Parse(descriptor.PackageID); err != nil {
-		return "", fmt.Errorf("uploaded MSI descriptor has an invalid package ID: %w", err)
+	if id, err := uuid.Parse(packageID); err != nil || id == uuid.Nil || id.String() != packageID {
+		return "", errors.New("uploaded installer descriptor has an invalid package ID")
 	}
-	if len(descriptor.SHA256) != 64 {
-		return "", errors.New("uploaded MSI descriptor is incomplete")
+	if hash, err := hex.DecodeString(checksum); err != nil || len(hash) != sha256.Size || size < 0 || size == math.MaxInt64 {
+		return "", errors.New("uploaded installer descriptor is incomplete")
 	}
 	downloadURL := *base
-	downloadURL.Path = "/api/v1/packages/download/" + url.PathEscape(descriptor.PackageID)
+	downloadURL.Path = "/api/v1/packages/download/" + url.PathEscape(packageID)
 	downloadURL.RawQuery = ""
 	downloadURL.Fragment = ""
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL.String(), nil)
@@ -76,17 +81,17 @@ func downloadUploadedMSI(ctx context.Context, client *http.Client, consoleBaseUR
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("download uploaded MSI: %w", err)
+		return "", fmt.Errorf("download uploaded installer: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download uploaded MSI: unexpected HTTP status %d", resp.StatusCode)
+		return "", fmt.Errorf("download uploaded installer: unexpected HTTP status %d", resp.StatusCode)
 	}
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		return "", err
 	}
-	finalPath := filepath.Join(cacheDir, descriptor.PackageID+".msi")
-	temporary, err := os.CreateTemp(cacheDir, descriptor.PackageID+"-*.partial")
+	finalPath := filepath.Join(cacheDir, packageID+extension)
+	temporary, err := os.CreateTemp(cacheDir, packageID+"-*.partial")
 	if err != nil {
 		return "", err
 	}
@@ -100,22 +105,22 @@ func downloadUploadedMSI(ctx context.Context, client *http.Client, consoleBaseUR
 	}()
 	hasher := sha256.New()
 	var body io.Reader = resp.Body
-	if descriptor.Size > 0 {
-		body = io.LimitReader(resp.Body, descriptor.Size+1)
+	if size > 0 {
+		body = io.LimitReader(resp.Body, size+1)
 	}
 	written, err := io.Copy(io.MultiWriter(temporary, hasher), body)
 	if err != nil {
-		return "", fmt.Errorf("write uploaded MSI: %w", err)
+		return "", fmt.Errorf("write uploaded installer: %w", err)
 	}
-	if descriptor.Size > 0 {
-		if written != descriptor.Size {
-			return "", fmt.Errorf("uploaded MSI size mismatch: got %d, want %d", written, descriptor.Size)
+	if size > 0 {
+		if written != size {
+			return "", fmt.Errorf("uploaded installer size mismatch: got %d, want %d", written, size)
 		}
 	} else if written == 0 {
-		return "", errors.New("uploaded MSI is empty")
+		return "", errors.New("uploaded installer is empty")
 	}
-	if actual := hex.EncodeToString(hasher.Sum(nil)); !strings.EqualFold(actual, descriptor.SHA256) {
-		return "", errors.New("uploaded MSI SHA-256 mismatch")
+	if actual := hex.EncodeToString(hasher.Sum(nil)); !strings.EqualFold(actual, checksum) {
+		return "", errors.New("uploaded installer SHA-256 mismatch")
 	}
 	if err := temporary.Sync(); err != nil {
 		return "", err

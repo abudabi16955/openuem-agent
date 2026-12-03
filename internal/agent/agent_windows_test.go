@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	openuem_nats "github.com/open-uem/nats"
 	"github.com/open-uem/openuem-agent/internal/agent/dsc"
 	"github.com/open-uem/wingetcfg/wingetcfg"
-	"slices"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRunTasksGuaranteedReportOnTaskError(t *testing.T) {
@@ -297,4 +299,19 @@ func TestMSIPackageTask_WindowsInstallerStatusCheck(t *testing.T) {
 			t.Error("task with unknown installed version must not be marked successful")
 		}
 	})
+}
+
+func TestApplyConfigurationDispatchesEXEOnlyProfile(t *testing.T) {
+	a := &Agent{}
+	control := &dsc.TaskControl{}
+	path := filepath.Join(t.TempDir(), "tasks.json")
+	exe := map[string]openuem_nats.UploadedEXEPackage{
+		"task_78_5": {Size: 0},
+	}
+	reports, err := a.ApplyConfiguration(15, []byte("null\n"), nil, nil, nil, exe, control, path, false)
+	require.NoError(t, err)
+	require.Len(t, reports, 1)
+	require.Equal(t, "task_78_5", reports[0].Name)
+	require.True(t, reports[0].Failed)
+	require.Contains(t, reports[0].StdErr, "invalid EXE descriptor size or timeout")
 }

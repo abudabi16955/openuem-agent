@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -76,6 +77,15 @@ func (e *WindowsExecutor) Execute(pkg PackageItem, localPath string, userTokens 
 		return "", fmt.Errorf("user execution context requires a valid user token")
 	}
 
+	if pkgType == "exe" {
+		if !filepath.IsAbs(localPath) || !strings.EqualFold(filepath.Ext(localPath), ".exe") {
+			return "", errors.New("EXE installer requires an absolute .exe path")
+		}
+		if execContext != "system" && execContext != "user" {
+			return "", errors.New("invalid EXE execution context")
+		}
+	}
+
 	// Sanity check before execution for local files (size > 0, PE signature MZ for .exe)
 	if localPath != "" && pkgType != "winget" {
 		if err := ValidateInstaller(localPath); err != nil {
@@ -97,11 +107,13 @@ func (e *WindowsExecutor) Execute(pkg PackageItem, localPath string, userTokens 
 		output, execErr = e.runCommand("msiexec.exe", args, execContext, userToken)
 
 	case "exe":
-		if execContext == "user" && localPath != "" {
-			e.prepareUserPermissions(localPath, userToken)
+		// CommandLineToArgvW parses the argument syntax used by Windows
+		// installers, including quoted paths and literal backslashes.
+		args, err := windows.DecomposeCommandLine("installer.exe " + strings.TrimSpace(pkg.SilentArgs))
+		if err != nil {
+			return "", fmt.Errorf("invalid EXE installer arguments: %w", err)
 		}
-		args := BuildCustomArgs(pkg.SilentArgs)
-		output, execErr = e.runCommand(localPath, args, execContext, userToken)
+		output, execErr = e.runCommand(localPath, args[1:], execContext, userToken)
 
 	case "zip":
 		scratchDir := filepath.Join(GetSelfServiceDir(), "scratch", pkg.ID)
@@ -192,6 +204,7 @@ func (e *WindowsExecutor) runAsSystem(cmdPath string, args []string) (string, er
 		CreationFlags: windows.CREATE_NO_WINDOW,
 	}
 
+	cmd.WaitDelay = time.Second
 	err := cmd.Run()
 	output := stdout.String()
 	if stderr.Len() > 0 {
@@ -199,6 +212,10 @@ func (e *WindowsExecutor) runAsSystem(cmdPath string, args []string) (string, er
 			output += "\n"
 		}
 		output += stderr.String()
+	}
+
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return output, ctx.Err()
 	}
 
 	if err != nil {
@@ -275,31 +292,26 @@ func (e *WindowsExecutor) runAsUser(cmdPath string, args []string, userToken win
 		return "", fmt.Errorf("failed to encode command line: %w", err)
 	}
 
-	// 4. Create pipe for stdout/stderr with permissive DACL
-	sd, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;WD)")
+	// Capture output in a file so a child process retaining the inherited
+	// output handle cannot block the installer after it exits or times out.
+	capture, err := os.CreateTemp("", "openuem-install-*.log")
 	if err != nil {
-		return "", fmt.Errorf("failed to create security descriptor: %w", err)
+		return "", err
 	}
-	sa := windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		InheritHandle:      1,
-		SecurityDescriptor: sd,
+	defer os.Remove(capture.Name())
+	defer capture.Close()
+	var outputHandle windows.Handle
+	process := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(process, windows.Handle(capture.Fd()), process, &outputHandle, 0, true, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return "", fmt.Errorf("duplicate installer output handle: %w", err)
 	}
-
-	var readPipe, writePipe windows.Handle
-	if err := windows.CreatePipe(&readPipe, &writePipe, &sa, 0); err != nil {
-		return "", fmt.Errorf("failed to create pipe: %w", err)
-	}
-	defer windows.CloseHandle(readPipe)
-	_ = windows.SetHandleInformation(readPipe, windows.HANDLE_FLAG_INHERIT, 0)
-
 	// 5. Setup STARTUPINFO and PROCESS_INFORMATION without modifying WinSta0 DACL (S-11, S-12)
 	si := windows.StartupInfo{
 		Cb:         uint32(unsafe.Sizeof(windows.StartupInfo{})),
 		Flags:      windows.STARTF_USESTDHANDLES | windows.STARTF_USESHOWWINDOW,
 		ShowWindow: windows.SW_HIDE,
-		StdOutput:  writePipe,
-		StdErr:     writePipe,
+		StdOutput:  outputHandle,
+		StdErr:     outputHandle,
 	}
 	var pi windows.ProcessInformation
 
@@ -324,7 +336,7 @@ func (e *WindowsExecutor) runAsUser(cmdPath string, args []string, userToken win
 		uintptr(unsafe.Pointer(&si)),
 		uintptr(unsafe.Pointer(&pi)),
 	)
-	_ = windows.CloseHandle(writePipe)
+	_ = windows.CloseHandle(outputHandle)
 
 	if ret == 0 {
 		return "", fmt.Errorf("CreateProcessWithTokenW failed: %v", procErr)
@@ -332,50 +344,32 @@ func (e *WindowsExecutor) runAsUser(cmdPath string, args []string, userToken win
 	defer windows.CloseHandle(pi.Process)
 	defer windows.CloseHandle(pi.Thread)
 
-	// 7. Concurrently read output from pipe until EOF
-	var outBuf bytes.Buffer
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		buf := make([]byte, 4096)
-		for {
-			var bytesRead uint32
-			err := windows.ReadFile(readPipe, buf, &bytesRead, nil)
-			if bytesRead > 0 {
-				outBuf.Write(buf[:bytesRead])
-			}
-			if err != nil {
-				break
-			}
-		}
-	}()
-
-	// 8. Wait for process completion with timeout
 	timeoutMs := uint32(windows.INFINITE)
 	if e.timeout > 0 {
 		timeoutMs = uint32(e.timeout / time.Millisecond)
 	}
 
 	event, waitErr := windows.WaitForSingleObject(pi.Process, timeoutMs)
-	if waitErr != nil {
+	if waitErr != nil || event == uint32(windows.WAIT_TIMEOUT) {
 		_ = windows.TerminateProcess(pi.Process, 1)
-		<-readDone
-		return outBuf.String(), fmt.Errorf("WaitForSingleObject failed: %w", waitErr)
+	}
+	output := ""
+	if _, err := capture.Seek(0, io.SeekStart); err == nil {
+		data, _ := io.ReadAll(io.LimitReader(capture, 1<<20))
+		output = string(data)
+	}
+	if waitErr != nil {
+		return output, fmt.Errorf("WaitForSingleObject failed: %w", waitErr)
 	}
 	if event == uint32(windows.WAIT_TIMEOUT) {
-		_ = windows.TerminateProcess(pi.Process, 1)
-		<-readDone
-		return outBuf.String(), fmt.Errorf("user command execution timed out after %v", e.timeout)
+		return output, fmt.Errorf("user command execution timed out after %v: %w", e.timeout, context.DeadlineExceeded)
 	}
-
-	<-readDone
 
 	var exitCode uint32
 	if err := windows.GetExitCodeProcess(pi.Process, &exitCode); err != nil {
-		return outBuf.String(), fmt.Errorf("failed to get exit code: %w", err)
+		return output, fmt.Errorf("failed to get exit code: %w", err)
 	}
 
-	output := outBuf.String()
 	if exitCode != 0 {
 		return output, &commandExitError{Code: int(exitCode), Output: output}
 	}
