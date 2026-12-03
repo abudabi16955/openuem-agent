@@ -27,6 +27,7 @@ type IPCResponse struct {
 	Task    *InstallationTask  `json:"task,omitempty"`
 	Tasks   []InstallationTask `json:"tasks"`
 	Status  JobStatus          `json:"status,omitempty"`
+	IconURL string             `json:"icon_url,omitempty"`
 }
 
 // IPCDispatcher handles and validates incoming IPC requests.
@@ -91,6 +92,7 @@ func (d *IPCDispatcher) Dispatch(req IPCRequest, userTokens ...uintptr) IPCRespo
 		cat := d.catalogMgr.GetCatalog()
 		for i := range cat.Packages {
 			cat.Packages[i].InstalledVersion = DetectInstalledVersion(cat.Packages[i], d.installedStore)
+			stripIcon(&cat.Packages[i])
 		}
 		return IPCResponse{
 			Success: true,
@@ -108,11 +110,26 @@ func (d *IPCDispatcher) Dispatch(req IPCRequest, userTokens ...uintptr) IPCRespo
 		cat := d.catalogMgr.GetCatalog()
 		for i := range cat.Packages {
 			cat.Packages[i].InstalledVersion = DetectInstalledVersion(cat.Packages[i], d.installedStore)
+			stripIcon(&cat.Packages[i])
 		}
 		return IPCResponse{
 			Success: true,
 			Catalog: &cat,
 		}
+
+	case "get_icon":
+		// Icons are intentionally excluded from the catalog payload because a
+		// single base64 icon can exceed the IPC frame. The portal fetches them
+		// lazily, one package at a time, through this action.
+		closeToken(userToken)
+		if req.PackageID == "" {
+			return IPCResponse{Success: false, Error: "package_id is required"}
+		}
+		pkg, found := d.catalogMgr.FindPackage(req.PackageID)
+		if !found {
+			return IPCResponse{Success: false, Error: fmt.Sprintf("package %s is not found in authorized catalog", req.PackageID)}
+		}
+		return IPCResponse{Success: true, IconURL: pkg.IconURL}
 
 	case "install":
 		// CRITICAL SECURITY ENFORCEMENT:
@@ -186,6 +203,13 @@ func (d *IPCDispatcher) Dispatch(req IPCRequest, userTokens ...uintptr) IPCRespo
 			Error:   fmt.Sprintf("unknown action: %s", req.Action),
 		}
 	}
+}
+
+// stripIcon reports whether a package has an icon and removes the heavy icon
+// payload from the catalog response. Icons are served separately via get_icon.
+func stripIcon(p *PackageItem) {
+	p.HasIcon = p.IconURL != ""
+	p.IconURL = ""
 }
 
 // reconcileInstalled prunes installed records whose MSI product is no longer
