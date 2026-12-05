@@ -1,6 +1,9 @@
 let packages = [];
 let statuses = {};
-let pendingInstalls = new Set();
+// package id -> time the install was requested. The entry bridges the gap until the
+// task shows up in /api/status and is dropped when the task finishes or vanishes.
+let pendingInstalls = new Map();
+const PENDING_INSTALL_GRACE_MS = 30000;
 let selectedCategory = "all";
 let searchQuery = "";
 
@@ -261,6 +264,16 @@ async function applyStatusResponse(data) {
     }
   });
 
+  // A request whose task never appears (or disappeared without "installed"/"failed")
+  // must not leave its card on "Processing..." forever. The grace period covers the
+  // short window before a freshly requested task is listed.
+  const now = Date.now();
+  pendingInstalls.forEach((requestedAt, pkgID) => {
+    if (!seenPackages.has(pkgID) && now - requestedAt >= PENDING_INSTALL_GRACE_MS) {
+      pendingInstalls.delete(pkgID);
+    }
+  });
+
   // A vanished task means the installed state may have changed (uninstall),
   // so refresh the catalog to recompute installed_version from the store.
   if (edgeInstalledDetected || staleStatusDetected) {
@@ -399,21 +412,22 @@ function buildCard(pkg) {
   const card = document.createElement("div");
   card.className = "card";
 
-  let metaText = pkg.publisher ? `${pkg.publisher} • ` : "";
-  metaText += `v${pkgVer}`;
+  // Catalog fields come from the console: escape them before they reach innerHTML.
+  let metaText = pkg.publisher ? `${escapeHtml(pkg.publisher)} • ` : "";
+  metaText += `v${escapeHtml(pkgVer)}`;
   if (installedVer) {
-    metaText += ` ${t("installedMeta", { version: installedVer })}`;
+    metaText += ` ${escapeHtml(t("installedMeta", { version: installedVer }))}`;
   }
 
   card.innerHTML = `
     <div class="card-header">
       <div class="card-icon">${renderIcon(pkg)}</div>
       <div class="card-title">
-        <h3>${pkg.name}</h3>
+        <h3>${escapeHtml(pkg.name)}</h3>
         <div class="meta">${metaText}</div>
       </div>
     </div>
-    <div class="card-desc">${pkg.description || t("noDescription")}</div>
+    <div class="card-desc">${pkg.description ? escapeHtml(pkg.description) : t("noDescription")}</div>
     <div class="card-footer">
       <span class="badge ${state.badgeClass}">${escapeHtml(state.badgeText)}</span>
       <button class="${state.btnClass}"${state.installable ? "" : " disabled"}>${escapeHtml(state.btnText)}</button>
@@ -488,7 +502,7 @@ async function installPackage(packageId, btnElement) {
     return;
   }
 
-  pendingInstalls.add(packageId);
+  pendingInstalls.set(packageId, Date.now());
   if (btnElement) {
     btnElement.disabled = true;
     btnElement.textContent = t("sending");

@@ -159,6 +159,11 @@ const TWO_PACKAGES = [
   { id: "pkg-b", name: "App B", version: "1.0" },
 ];
 
+// The portal mutates the catalog objects it is given (installed_version), so tests that
+// run after those mutations take a copy of the original definition.
+const PRISTINE_PACKAGES = JSON.stringify(TWO_PACKAGES);
+const freshPackages = () => JSON.parse(PRISTINE_PACKAGES);
+
 function status(id, state) {
   return { id: `task-${id}`, package_id: id, status: state };
 }
@@ -238,4 +243,51 @@ test("install to installed refreshes the catalog once and keeps other cards", as
   );
   assert.equal(grid.children[1], cardB, "the untouched package keeps its card");
   assert.equal(counters().cardsCreated - createdBefore, 1, "only the installed package's card is rebuilt");
+});
+
+test("a pending install whose task never shows up returns the card to Install", async () => {
+  const { context, grid } = loadPortal({ success: true, tasks: [] }, freshPackages());
+  await vm.runInContext("fetchCatalog()", context);
+  const cardA = grid.children[0];
+
+  // Just requested: the task is not listed yet, so the card keeps "Processing...".
+  vm.runInContext('pendingInstalls.set("pkg-a", Date.now())', context);
+  await vm.runInContext("fetchStatuses()", context);
+  assert.equal(cardA.querySelector("button").disabled, true, "inside the grace period the card keeps waiting");
+  assert.equal(vm.runInContext('pendingInstalls.has("pkg-a")', context), true);
+
+  // The task vanished without "installed" or "failed": the pending flag must not stick.
+  vm.runInContext('pendingInstalls.set("pkg-a", Date.now() - 60000)', context);
+  await vm.runInContext("fetchStatuses()", context);
+  assert.equal(vm.runInContext('pendingInstalls.has("pkg-a")', context), false);
+  assert.equal(cardA.querySelector(".badge").className, "badge available");
+  assert.equal(cardA.querySelector("button").disabled, false, "the action is available again");
+  assert.equal(typeof cardA.querySelector("button").onclick, "function");
+});
+
+test("a pending install that is still listed keeps its card busy past the grace period", async () => {
+  const { context, grid } = loadPortal({ success: true, tasks: [status("pkg-a", "installing")] }, freshPackages());
+  await vm.runInContext("fetchCatalog()", context);
+  vm.runInContext('pendingInstalls.set("pkg-a", Date.now() - 60000)', context);
+  await vm.runInContext("fetchStatuses()", context);
+  assert.equal(vm.runInContext('pendingInstalls.has("pkg-a")', context), true, "a listed task is never dropped by age");
+  assert.equal(grid.children[0].querySelector("button").disabled, true);
+});
+
+test("catalog text is escaped before it reaches innerHTML", async () => {
+  const hostile = [{
+    id: "pkg-x",
+    name: "<img src=x onerror=alert(1)>",
+    publisher: "<b>Pub</b>",
+    description: "<script>alert(2)</script>",
+    version: "1.0<i>",
+    installed_version: "0.9<u>",
+  }];
+  const { context, grid } = loadPortal({ success: true, tasks: [] }, hostile);
+  await vm.runInContext("fetchCatalog()", context);
+  const html = grid.children.map((child) => child.innerHTML).join("\n");
+  assert.doesNotMatch(html, /<img|<script|<b>|<i>|<u>/, "no catalog field may inject markup");
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(html, /&lt;script&gt;alert\(2\)&lt;\/script&gt;/);
+  assert.match(html, /&lt;b&gt;Pub&lt;\/b&gt;/);
 });
