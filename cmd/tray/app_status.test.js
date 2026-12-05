@@ -32,6 +32,15 @@ function makeElement(tagName) {
     getAttribute() {
       return null;
     },
+    // Stable stub children so tests can observe in-place mutation of a card's
+    // badge and button.
+    querySelector(selector) {
+      this._queried = this._queried || {};
+      if (!this._queried[selector]) {
+        this._queried[selector] = makeElement(selector);
+      }
+      return this._queried[selector];
+    },
     get innerHTML() {
       return this._innerHTML;
     },
@@ -44,7 +53,7 @@ function makeElement(tagName) {
   };
 }
 
-function loadPortal(statusResponse) {
+function loadPortal(statusResponse, catalogPackages) {
   const grid = makeElement("main");
   const categorySelect = makeElement("select");
   const elements = {
@@ -66,8 +75,18 @@ function loadPortal(statusResponse) {
   };
 
   const fetchCalls = [];
+  let gridWrites = 0;
+  let cardsCreated = 0;
+  const origCreate = document.createElement;
+  document.createElement = (tag) => {
+    cardsCreated++;
+    return origCreate(tag);
+  };
   const fetch = async (url) => {
     fetchCalls.push(url);
+    if (url.startsWith("/api/icon")) {
+      return { ok: true, json: async () => ({ success: true, icon_url: "data:image/png;base64,AAAA" }) };
+    }
     if (url === "/api/status") {
       return { json: async () => statusResponse };
     }
@@ -76,7 +95,7 @@ function loadPortal(statusResponse) {
         json: async () => ({
           success: true,
           catalog: {
-            packages: [{ id: "pkg-legacy", name: "Legacy App", version: "1.0" }],
+            packages: catalogPackages || [{ id: "pkg-legacy", name: "Legacy App", version: "1.0" }],
           },
         }),
       };
@@ -101,7 +120,7 @@ function loadPortal(statusResponse) {
   load("locales.js");
   load("app.js");
 
-  return { context, grid, fetchCalls };
+  return { context, grid, fetchCalls, counters: () => ({ cardsCreated }) };
 }
 
 async function assertEmptyQueueReturnsToInstall(statusResponse) {
@@ -133,4 +152,90 @@ test("missing tasks field clears a stale installed status", async () => {
 
 test("empty tasks array clears a stale installed status", async () => {
   await assertEmptyQueueReturnsToInstall({ success: true, tasks: [] });
+});
+
+const TWO_PACKAGES = [
+  { id: "pkg-a", name: "App A", version: "1.0" },
+  { id: "pkg-b", name: "App B", version: "1.0" },
+];
+
+function status(id, state) {
+  return { id: `task-${id}`, package_id: id, status: state };
+}
+
+test("unchanged statuses do not rebuild or touch any card", async () => {
+  const { context, grid, counters } = loadPortal({ success: true, tasks: [status("pkg-a", "installing")] }, TWO_PACKAGES);
+  await vm.runInContext("fetchCatalog()", context);
+  await vm.runInContext("fetchStatuses()", context);
+
+  const cardsBefore = grid.children.slice();
+  const createdBefore = counters().cardsCreated;
+  const badgeBefore = cardsBefore[0].querySelector(".badge").textContent;
+  assert.equal(cardsBefore.length, 2);
+
+  for (let i = 0; i < 3; i++) {
+    await vm.runInContext("fetchStatuses()", context);
+  }
+
+  assert.equal(counters().cardsCreated, createdBefore, "polling must not create new card elements");
+  assert.equal(grid.children.length, 2);
+  grid.children.forEach((card, i) => assert.equal(card, cardsBefore[i], "card elements must be reused"));
+  assert.equal(cardsBefore[0].querySelector(".badge").textContent, badgeBefore);
+});
+
+test("a status change mutates only that package's badge and button in place", async () => {
+  const { context, grid, counters } = loadPortal({ success: true, tasks: [status("pkg-a", "installing")] }, TWO_PACKAGES);
+  await vm.runInContext("fetchCatalog()", context);
+  await vm.runInContext("fetchStatuses()", context);
+
+  const [cardA, cardB] = grid.children.slice();
+  const createdBefore = counters().cardsCreated;
+  const otherBadge = cardB.querySelector(".badge").textContent;
+  assert.equal(cardA.querySelector(".badge").className, "badge installing");
+  assert.equal(cardA.querySelector("button").disabled, true);
+
+  // installing -> failed: only card A changes, in place.
+  vm.runInContext('applyStatusResponse({ tasks: [{ id: "task-pkg-a", package_id: "pkg-a", status: "failed" }] })', context);
+  await Promise.resolve();
+
+  assert.equal(counters().cardsCreated, createdBefore, "no card may be rebuilt for a status change");
+  assert.equal(grid.children[0], cardA);
+  assert.equal(grid.children[1], cardB);
+  assert.equal(cardA.querySelector(".badge").className, "badge failed");
+  assert.equal(cardA.querySelector("button").disabled, false);
+  assert.equal(typeof cardA.querySelector("button").onclick, "function", "Retry must be clickable");
+  assert.equal(cardB.querySelector(".badge").textContent, otherBadge);
+});
+
+test("each icon is fetched once per session and reused after a rebuild", async () => {
+  const pkgs = [{ id: "pkg-a", name: "App A", version: "1.0", has_icon: true }];
+  const { context, fetchCalls } = loadPortal({ success: true, tasks: [] }, pkgs);
+
+  const first = await vm.runInContext('loadIcon("pkg-a")', context);
+  const second = await vm.runInContext('loadIcon("pkg-a")', context);
+  const parallel = await vm.runInContext('Promise.all([loadIcon("pkg-a"), loadIcon("pkg-a")])', context);
+
+  assert.equal(first, "data:image/png;base64,AAAA");
+  assert.equal(second, first);
+  assert.deepEqual(Array.from(parallel), [first, first]);
+  assert.equal(fetchCalls.filter((u) => u.startsWith("/api/icon")).length, 1);
+});
+
+test("install to installed refreshes the catalog once and keeps other cards", async () => {
+  const { context, grid, fetchCalls, counters } = loadPortal({ success: true, tasks: [status("pkg-a", "installing")] }, TWO_PACKAGES);
+  await vm.runInContext("fetchCatalog()", context);
+  await vm.runInContext("fetchStatuses()", context);
+  const cardB = grid.children[1];
+  const callsBefore = fetchCalls.length;
+  const createdBefore = counters().cardsCreated;
+
+  await vm.runInContext('applyStatusResponse({ tasks: [{ id: "task-pkg-a", package_id: "pkg-a", status: "installed" }] })', context);
+
+  assert.equal(
+    fetchCalls.slice(callsBefore).filter((u) => u === "/api/catalog").length,
+    1,
+    "the edge transition refreshes the catalog exactly once"
+  );
+  assert.equal(grid.children[1], cardB, "the untouched package keeps its card");
+  assert.equal(counters().cardsCreated - createdBefore, 1, "only the installed package's card is rebuilt");
 });

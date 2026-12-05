@@ -31,23 +31,69 @@ function renderIcon(pkg) {
   return `<img class="card-icon" data-icon-for="${escapeAttr(pkgId)}" alt="${escapeAttr(name)}">`;
 }
 
+// Per-session icon cache: every icon is fetched at most once and then reused by
+// every card that is (re)built. iconPromises de-duplicates in-flight requests,
+// iconUrls lets a rebuilt card get its icon synchronously (no empty-icon flash).
+const iconPromises = new Map();
+const iconUrls = new Map();
+const hydratedImages = new WeakSet();
+
+function clearIconCache() {
+  iconPromises.clear();
+  iconUrls.clear();
+}
+
+// Resolves to the icon URL, or null when the package has no usable icon.
+// Transient failures are not cached so a later card build can retry.
+function loadIcon(pkgId) {
+  if (iconUrls.has(pkgId)) {
+    return Promise.resolve(iconUrls.get(pkgId));
+  }
+  if (iconPromises.has(pkgId)) {
+    return iconPromises.get(pkgId);
+  }
+  const promise = (async () => {
+    try {
+      const res = await fetch("/api/icon?package_id=" + encodeURIComponent(pkgId), { headers: authHeaders() });
+      if (!res.ok) {
+        iconPromises.delete(pkgId);
+        return null;
+      }
+      const data = await res.json();
+      const url = data && data.success && data.icon_url ? data.icon_url : null;
+      if (url) {
+        iconUrls.set(pkgId, url);
+      } else {
+        iconPromises.set(pkgId, Promise.resolve(null));
+      }
+      return url;
+    } catch (e) {
+      // A missing icon must never block the catalog.
+      iconPromises.delete(pkgId);
+      return null;
+    }
+  })();
+  iconPromises.set(pkgId, promise);
+  return promise;
+}
+
 async function hydrateIcons(container) {
   if (!container || typeof container.querySelectorAll !== "function") {
     return;
   }
-  const icons = Array.from(container.querySelectorAll("img[data-icon-for]"));
+  const icons = Array.from(container.querySelectorAll("img[data-icon-for]"))
+    .filter(img => !hydratedImages.has(img));
   await Promise.all(icons.map(async (img) => {
     const pkgId = img.getAttribute("data-icon-for");
     if (!pkgId) return;
-    try {
-      const res = await fetch("/api/icon?package_id=" + encodeURIComponent(pkgId), { headers: authHeaders() });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data && data.success && data.icon_url) {
-        img.src = data.icon_url;
-      }
-    } catch (e) {
-      // A missing icon must never block the catalog.
+    hydratedImages.add(img);
+    if (iconUrls.has(pkgId)) {
+      img.src = iconUrls.get(pkgId);
+      return;
+    }
+    const url = await loadIcon(pkgId);
+    if (url) {
+      img.src = url;
     }
   }));
 }
@@ -238,6 +284,9 @@ async function syncCatalog() {
     const data = await res.json();
     if (data.success) {
       showToast(t("syncSuccess"));
+      // An explicit sync may change icons: drop the per-session caches once.
+      clearIconCache();
+      cardCache.clear();
       if (data.catalog && data.catalog.packages) {
         packages = data.catalog.packages;
         populateCategories();
@@ -279,6 +328,124 @@ function populateCategories() {
   select.value = current || "all";
 }
 
+function escapeHtml(value) {
+  return String(value).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+}
+
+// What a card shows for the current task status / installed version. Pure, so
+// the same value drives both the first render and in-place updates.
+function packageViewState(pkg) {
+  const pkgId = pkg.id || pkg.ID;
+  const pkgVer = pkg.version || "1.0";
+  const installedVer = pkg.installed_version || "";
+  const taskStatus = statuses[pkgId] || "";
+  const isPending = pendingInstalls.has(pkgId);
+
+  if (isPending || taskStatus === "queued" || taskStatus === "downloading" || taskStatus === "installing") {
+    const badgeText = getStatusLabel(taskStatus);
+    return {
+      badgeClass: taskStatus === "queued" ? "queued" : (taskStatus === "downloading" ? "downloading" : "installing"),
+      badgeText,
+      btnClass: "btn",
+      btnText: `${badgeText}...`,
+      installable: false,
+    };
+  }
+  if (taskStatus === "failed") {
+    return { badgeClass: "failed", badgeText: t("statusFailed"), btnClass: "btn", btnText: t("btnRetry"), installable: true };
+  }
+  if (!installedVer && taskStatus !== "installed") {
+    return { badgeClass: "available", badgeText: t("statusAvailable"), btnClass: "btn", btnText: t("btnInstall"), installable: true };
+  }
+  const activeInstalledVer = installedVer || pkgVer;
+  if (compareVersions(activeInstalledVer, pkgVer) < 0) {
+    return {
+      badgeClass: "upgrade",
+      badgeText: t("upgradeBadge", { version: activeInstalledVer }),
+      btnClass: "btn btn-upgrade",
+      btnText: t("btnUpgrade", { version: pkgVer }),
+      installable: true,
+    };
+  }
+  return { badgeClass: "installed", badgeText: t("statusInstalled"), btnClass: "btn", btnText: t("statusInstalled"), installable: false };
+}
+
+// Cards are kept per package id. A status poll only touches the badge and the
+// button of the cards whose state changed; the card (and its icon) is rebuilt
+// only when its catalog data changes.
+const cardCache = new Map();
+
+function cardContentSignature(pkg) {
+  return JSON.stringify([pkg.id || pkg.ID, pkg.name, pkg.description, pkg.publisher, pkg.version, pkg.installed_version, pkg.category, !!pkg.has_icon]);
+}
+
+function applyCardState(entry, state) {
+  const { badge, btn, pkgId } = entry;
+  badge.className = `badge ${state.badgeClass}`;
+  badge.textContent = state.badgeText;
+  btn.className = state.btnClass;
+  btn.textContent = state.btnText;
+  btn.disabled = !state.installable;
+  btn.onclick = state.installable ? () => installPackage(pkgId, btn) : null;
+  entry.stateSignature = JSON.stringify(state);
+}
+
+function buildCard(pkg) {
+  const pkgId = pkg.id || pkg.ID;
+  const pkgVer = pkg.version || "1.0";
+  const installedVer = pkg.installed_version || "";
+  const state = packageViewState(pkg);
+
+  const card = document.createElement("div");
+  card.className = "card";
+
+  let metaText = pkg.publisher ? `${pkg.publisher} • ` : "";
+  metaText += `v${pkgVer}`;
+  if (installedVer) {
+    metaText += ` ${t("installedMeta", { version: installedVer })}`;
+  }
+
+  card.innerHTML = `
+    <div class="card-header">
+      <div class="card-icon">${renderIcon(pkg)}</div>
+      <div class="card-title">
+        <h3>${pkg.name}</h3>
+        <div class="meta">${metaText}</div>
+      </div>
+    </div>
+    <div class="card-desc">${pkg.description || t("noDescription")}</div>
+    <div class="card-footer">
+      <span class="badge ${state.badgeClass}">${escapeHtml(state.badgeText)}</span>
+      <button class="${state.btnClass}"${state.installable ? "" : " disabled"}>${escapeHtml(state.btnText)}</button>
+    </div>
+  `;
+
+  const entry = {
+    pkgId,
+    card,
+    contentSignature: cardContentSignature(pkg),
+    badge: card.querySelector(".badge"),
+    btn: card.querySelector("button"),
+  };
+  applyCardState(entry, state);
+  return entry;
+}
+
+function cardFor(pkg) {
+  const pkgId = pkg.id || pkg.ID;
+  let entry = cardCache.get(pkgId);
+  if (!entry || entry.contentSignature !== cardContentSignature(pkg)) {
+    entry = buildCard(pkg);
+    cardCache.set(pkgId, entry);
+    return entry;
+  }
+  const state = packageViewState(pkg);
+  if (entry.stateSignature !== JSON.stringify(state)) {
+    applyCardState(entry, state);
+  }
+  return entry;
+}
+
 function renderPackages() {
   const grid = document.getElementById("packageGrid");
   if (!grid) return;
@@ -293,78 +460,24 @@ function renderPackages() {
     return matchesCategory && matchesSearch;
   });
 
+  // Forget cards of packages that left the catalog.
+  const catalogIds = new Set(packages.map(pkg => pkg.id || pkg.ID));
+  Array.from(cardCache.keys()).forEach(id => {
+    if (!catalogIds.has(id)) cardCache.delete(id);
+  });
+
   if (filtered.length === 0) {
     grid.innerHTML = `<div class="empty-state">${t("emptyCatalog")}</div>`;
     return;
   }
 
-  grid.innerHTML = "";
-  filtered.forEach(pkg => {
-    const pkgId = pkg.id || pkg.ID;
-    const pkgVer = pkg.version || "1.0";
-    const installedVer = pkg.installed_version || "";
-    const taskStatus = statuses[pkgId] || "";
-    const isPending = pendingInstalls.has(pkgId);
-
-    let badgeText = "";
-    let badgeClass = "";
-    let buttonHtml = "";
-
-    if (isPending || taskStatus === "queued" || taskStatus === "downloading" || taskStatus === "installing") {
-      badgeClass = taskStatus === "queued" ? "queued" : (taskStatus === "downloading" ? "downloading" : "installing");
-      badgeText = getStatusLabel(taskStatus);
-      buttonHtml = `<button class="btn" disabled>${badgeText}...</button>`;
-    } else if (taskStatus === "failed") {
-      badgeClass = "failed";
-      badgeText = t("statusFailed");
-      buttonHtml = `<button class="btn" onclick="installPackage('${pkgId}', this)">${t("btnRetry")}</button>`;
-    } else if (!installedVer && taskStatus !== "installed") {
-      badgeClass = "available";
-      badgeText = t("statusAvailable");
-      buttonHtml = `<button class="btn" onclick="installPackage('${pkgId}', this)">${t("btnInstall")}</button>`;
-    } else {
-      const activeInstalledVer = installedVer || pkgVer;
-      const cmp = compareVersions(activeInstalledVer, pkgVer);
-
-      if (cmp < 0) {
-        badgeClass = "upgrade";
-        badgeText = t("upgradeBadge", { version: activeInstalledVer });
-        buttonHtml = `<button class="btn btn-upgrade" onclick="installPackage('${pkgId}', this)">${t("btnUpgrade", { version: pkgVer })}</button>`;
-      } else {
-        badgeClass = "installed";
-        badgeText = t("statusInstalled");
-        buttonHtml = `<button class="btn" disabled>${t("statusInstalled")}</button>`;
-      }
-    }
-
-    const card = document.createElement("div");
-    card.className = "card";
-
-    const iconHtml = renderIcon(pkg);
-
-    let metaText = pkg.publisher ? `${pkg.publisher} • ` : "";
-    metaText += `v${pkgVer}`;
-    if (installedVer) {
-      metaText += ` ${t("installedMeta", { version: installedVer })}`;
-    }
-
-    card.innerHTML = `
-      <div class="card-header">
-        <div class="card-icon">${iconHtml}</div>
-        <div class="card-title">
-          <h3>${pkg.name}</h3>
-          <div class="meta">${metaText}</div>
-        </div>
-      </div>
-      <div class="card-desc">${pkg.description || t("noDescription")}</div>
-      <div class="card-footer">
-        <span class="badge ${badgeClass}">${badgeText}</span>
-        ${buttonHtml}
-      </div>
-    `;
-
-    grid.appendChild(card);
-  });
+  const entries = filtered.map(cardFor);
+  const current = Array.from(grid.children || []);
+  const unchanged = current.length === entries.length && entries.every((entry, i) => current[i] === entry.card);
+  if (!unchanged) {
+    grid.innerHTML = "";
+    entries.forEach(entry => grid.appendChild(entry.card));
+  }
 
   hydrateIcons(grid);
 }
